@@ -45,7 +45,7 @@ pulsewatch/
 ├── .env                               # Local environment variables (git-ignored)
 ├── .gitignore                         # Project-wide git exclusion rules
 ├── .dockerignore                      # Docker build context exclusions
-├── .github/workflows/ci.yml           # Automated Go formatting, vet, migrations, and -race CI
+├── .github/dependabot.yml             # Automated weekly Go module and Docker dependency updates
 ├── Makefile                           # Common dev, migration, lint, build, and test targets
 ├── docker-compose.yml                 # Local multi-container stack (Postgres, RabbitMQ, Mailpit, Go services)
 ├── go.work                            # Go workspace coordinating all 6 modules

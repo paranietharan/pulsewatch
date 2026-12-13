@@ -1,0 +1,39 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directories:
+      - "/pkg/contracts"
+      - "/pulse-watch-db"
+      - "/pulsewatch-api"
+      - "/pulsewatch-scheduler"
+      - "/pulsewatch-probe-worker"
+      - "/pulsewatch-notification-service"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      go-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/pulse-watch-db"
+      - "/pulsewatch-api"
+      - "/pulsewatch-scheduler"
+      - "/pulsewatch-probe-worker"
+      - "/pulsewatch-notification-service"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
