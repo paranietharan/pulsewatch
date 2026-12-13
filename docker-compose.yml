@@ -78,6 +78,14 @@ services:
     restart: "no"
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-pulsewatch}:${POSTGRES_PASSWORD:-pulsewatch_secret}@postgres:5432/${POSTGRES_DB:-pulsewatch}?sslmode=disable
+      SEED_ADMIN_FIRST_NAME: ${SEED_ADMIN_FIRST_NAME:-}
+      SEED_ADMIN_LAST_NAME: ${SEED_ADMIN_LAST_NAME:-}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
+      SEED_USER_FIRST_NAME: ${SEED_USER_FIRST_NAME:-}
+      SEED_USER_LAST_NAME: ${SEED_USER_LAST_NAME:-}
+      SEED_USER_EMAIL: ${SEED_USER_EMAIL:-}
+      SEED_USER_PASSWORD: ${SEED_USER_PASSWORD:-}
     depends_on:
       postgres:
         condition: service_healthy

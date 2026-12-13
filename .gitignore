@@ -6,6 +6,8 @@
 
 # Go
 bin/
+/pulsewatch-db
+/pulsewatch-notification-service/pulsewatch-notification-service
 *.exe
 *.exe~
 *.dll

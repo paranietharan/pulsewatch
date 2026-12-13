@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
@@ -40,6 +42,17 @@ func main() {
 	command := "up"
 	if len(os.Args) > 1 {
 		command = os.Args[1]
+	}
+
+	if command == "seed" {
+		seedCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		fmt.Println("Seeding database accounts from environment...")
+		if err := seedDatabase(seedCtx, dbURL); err != nil {
+			log.Fatalf("Database seed failed: %v", err)
+		}
+		fmt.Println("Database seeding completed successfully!")
+		return
 	}
 
 	switch command {
@@ -96,7 +109,7 @@ func main() {
 		fmt.Printf("Forced migration version to %d.\n", targetVersion)
 
 	default:
-		fmt.Printf("Unknown command: %s\nAvailable commands: up, down [steps], status, force <version>\n", command)
+		fmt.Printf("Unknown command: %s\nAvailable commands: up, down [steps], status, force <version>, seed\n", command)
 		os.Exit(1)
 	}
 }
