@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,11 +32,10 @@ func TestComputeHMACSHA256(t *testing.T) {
 	}
 }
 
-func TestValidateWebhookURL(t *testing.T) {
+func TestValidateWebhookURL_SSRFProtection(t *testing.T) {
 	validURLs := []string{
 		"https://example.com/webhook",
 		"http://example.com:8080/hook",
-		"http://localhost:9000/webhook",
 	}
 	for _, u := range validURLs {
 		if err := validateWebhookURL(u); err != nil {
@@ -43,20 +43,26 @@ func TestValidateWebhookURL(t *testing.T) {
 		}
 	}
 
-	invalidURLs := []string{
+	blockedURLs := []string{
+		"http://localhost:9000/webhook",
+		"http://127.0.0.1:8080/admin",
+		"http://[::1]:8080/admin",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.5/internal",
+		"http://[64:ff9b::10.0.0.1]/hook",
 		"ftp://example.com/webhook",
 		"file:///etc/passwd",
 		"javascript:alert(1)",
 		"",
 	}
-	for _, u := range invalidURLs {
+	for _, u := range blockedURLs {
 		if err := validateWebhookURL(u); err == nil {
-			t.Errorf("expected URL %s to be invalid, got nil", u)
+			t.Errorf("expected SSRF/invalid URL %s to be blocked, got nil", u)
 		}
 	}
 }
 
-func TestWebhookDelivery_Success(t *testing.T) {
+func TestWebhookDelivery_SuccessAndSSRFBlocking(t *testing.T) {
 	receivedHeader := ""
 	receivedSignature := ""
 
@@ -67,10 +73,6 @@ func TestWebhookDelivery_Success(t *testing.T) {
 		_, _ = w.Write([]byte(`{"received":true}`))
 	}))
 	defer server.Close()
-
-	wn := &WebhookNotifier{
-		client: server.Client(),
-	}
 
 	payload := WebhookPayload{
 		EventID:     uuid.New(),
@@ -83,24 +85,47 @@ func TestWebhookDelivery_Success(t *testing.T) {
 		Timestamp:   time.Now().UTC(),
 	}
 
-	secret := "secret-webhook-key"
-	deliveryID := uuid.New()
+	// Default strict notifier blocks loopback httptest server
+	strictWN := NewWebhookNotifier()
+	st, _, err := strictWN.Deliver(context.Background(), uuid.New(), server.URL, "secret", payload)
+	if err == nil || st != "FAILED" {
+		t.Fatalf("expected strict WebhookNotifier to block loopback server, got status=%s err=%v", st, err)
+	}
 
-	status, attempts, err := wn.Deliver(context.Background(), deliveryID, server.URL, secret, payload)
+	// Explicit allowInternal=true delivers and signs payload
+	devWN := NewWebhookNotifierWithPolicy(true)
+	status, attempts, err := devWN.Deliver(context.Background(), uuid.New(), server.URL, "secret-webhook-key", payload)
 	if err != nil {
 		t.Fatalf("webhook deliver failed: %v", err)
 	}
+	if status != "DELIVERED" || attempts != 1 {
+		t.Errorf("expected DELIVERED on attempt 1, got %s (%d)", status, attempts)
+	}
+	if receivedHeader != "incident.opened" || !strings.HasPrefix(receivedSignature, "sha256=") {
+		t.Errorf("unexpected webhook headers: event=%q sig=%q", receivedHeader, receivedSignature)
+	}
+}
 
-	if status != "DELIVERED" {
-		t.Errorf("expected status DELIVERED, got %s", status)
+func TestEmailTemplates_HTMLEscapingAndHeaderSanitization(t *testing.T) {
+	if got := sanitizeHeaderValue("Alert\r\nBcc: evil@example.com"); strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("CRLF was not stripped from header: %q", got)
 	}
-	if attempts != 1 {
-		t.Errorf("expected 1 attempt, got %d", attempts)
+
+	rendered, err := renderTemplate(incidentOpenedTmpl, struct {
+		MonitorName string
+		MonitorURL  string
+		Timestamp   string
+		Cause       string
+	}{
+		MonitorName: `<script>alert("xss")</script>`,
+		MonitorURL:  "https://example.com",
+		Timestamp:   "now",
+		Cause:       `<img src=x onerror=alert(1)>`,
+	})
+	if err != nil {
+		t.Fatalf("render template failed: %v", err)
 	}
-	if receivedHeader != "incident.opened" {
-		t.Errorf("expected header incident.opened, got %s", receivedHeader)
-	}
-	if receivedSignature == "" {
-		t.Error("expected non-empty signature header")
+	if strings.Contains(rendered, "<script>") || strings.Contains(rendered, "<img src=x") {
+		t.Fatalf("expected HTML tags to be escaped, got: %s", rendered)
 	}
 }

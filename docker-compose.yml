@@ -58,6 +58,12 @@ services:
     ports:
       - "${SMTP_PORT:-1025}:1025"
       - "${MAILPIT_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     networks:
       - pulsewatch-network
 
@@ -66,8 +72,8 @@ services:
   # ----------------------------------------------------------------------------
   migrator:
     build:
-      context: ./pulse-watch-db
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: pulse-watch-db/Dockerfile
     container_name: pulsewatch-migrator
     restart: "no"
     environment:
@@ -79,12 +85,12 @@ services:
       - pulsewatch-network
 
   # ----------------------------------------------------------------------------
-  # REST API Service
+  # REST API & Result Processor Service
   # ----------------------------------------------------------------------------
   api:
     build:
-      context: ./pulsewatch-api
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: pulsewatch-api/Dockerfile
     container_name: pulsewatch-api
     restart: unless-stopped
     ports:
@@ -96,12 +102,20 @@ services:
       RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pulsewatch}:${RABBITMQ_DEFAULT_PASS:-pulsewatch_secret}@rabbitmq:5672/
       JWT_SECRET: ${JWT_SECRET}
       ENVIRONMENT: ${ENVIRONMENT:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      ALLOW_INTERNAL_PROBES: ${ALLOW_INTERNAL_PROBES:-false}
+      HEARTBEAT_RETENTION_DAYS: ${HEARTBEAT_RETENTION_DAYS:-30}
       CLIENT_IP_STRATEGY: ${CLIENT_IP_STRATEGY:-remote_addr}
       CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-}
       CLIENT_IP_TRUSTED_CIDRS: ${CLIENT_IP_TRUSTED_CIDRS:-}
       CLIENT_IP_TRUSTED_PROXIES: ${CLIENT_IP_TRUSTED_PROXIES:-1}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
       postgres:
         condition: service_healthy
@@ -117,8 +131,8 @@ services:
   # ----------------------------------------------------------------------------
   scheduler:
     build:
-      context: ./pulsewatch-scheduler
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: pulsewatch-scheduler/Dockerfile
     container_name: pulsewatch-scheduler
     restart: unless-stopped
     environment:
@@ -126,7 +140,14 @@ services:
       RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pulsewatch}:${RABBITMQ_DEFAULT_PASS:-pulsewatch_secret}@rabbitmq:5672/
       SCHEDULER_POLL_INTERVAL_SEC: ${SCHEDULER_POLL_INTERVAL_SEC:-5}
       SCHEDULER_BATCH_SIZE: ${SCHEDULER_BATCH_SIZE:-50}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SCHEDULER_HEALTH_ADDR: ":8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
       postgres:
         condition: service_healthy
@@ -142,8 +163,8 @@ services:
   # ----------------------------------------------------------------------------
   probe-worker:
     build:
-      context: ./pulsewatch-probe-worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: pulsewatch-probe-worker/Dockerfile
     container_name: pulsewatch-probe-worker
     restart: unless-stopped
     environment:
@@ -152,7 +173,15 @@ services:
       PROBE_WORKER_PREFETCH: ${PROBE_WORKER_PREFETCH:-20}
       PROBE_REGION: ${PROBE_REGION:-default}
       ALLOW_INTERNAL_PROBES: ${ALLOW_INTERNAL_PROBES:-false}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      DEGRADED_THRESHOLD_MS: ${DEGRADED_THRESHOLD_MS:-2500}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PROBE_HEALTH_ADDR: ":8082"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8082/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -164,8 +193,8 @@ services:
   # ----------------------------------------------------------------------------
   notification-service:
     build:
-      context: ./pulsewatch-notification-service
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: pulsewatch-notification-service/Dockerfile
     container_name: pulsewatch-notification-service
     restart: unless-stopped
     environment:
@@ -177,12 +206,24 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-PulseWatch <alerts@pulsewatch.dev>}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      ALLOW_INTERNAL_PROBES: ${ALLOW_INTERNAL_PROBES:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      NOTIFIER_HEALTH_ADDR: ":8083"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8083/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
       mailpit:
-        condition: service_started
+        condition: service_healthy
     networks:
       - pulsewatch-network
 

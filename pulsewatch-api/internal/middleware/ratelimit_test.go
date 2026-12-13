@@ -9,6 +9,7 @@ import (
 func TestRateLimiter(t *testing.T) {
 	// Limiter: 1 request/sec with burst capacity 2
 	limiter := NewRateLimiter(1.0, 2.0)
+	defer limiter.Stop()
 
 	handler := limiter.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

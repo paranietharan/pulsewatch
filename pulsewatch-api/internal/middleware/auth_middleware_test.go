@@ -47,6 +47,9 @@ func TestAuthMiddleware(t *testing.T) {
 	if w1.Code != http.StatusUnauthorized {
 		t.Errorf("missing header: expected 401, got %d", w1.Code)
 	}
+	if ct := w1.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("expected Content-Type application/json on 401, got %q", ct)
+	}
 
 	// Case 2: Malformed header -> 401
 	r2 := httptest.NewRequest(http.MethodGet, "/protected", nil)

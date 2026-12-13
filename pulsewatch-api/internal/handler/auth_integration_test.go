@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/crypto/bcrypt"
 	"pulsewatch-api/internal/config"
 	"pulsewatch-api/internal/database"
 	"pulsewatch-api/internal/handler"
@@ -24,7 +25,10 @@ import (
 func setupTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenService, func()) {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
 	if dbURL == "" {
 		dbURL = "postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable"
 	}
@@ -34,6 +38,9 @@ func setupTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenService, 
 
 	db, err := database.Connect(ctx, dbURL)
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL is required in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL is not accessible (%v)", err)
 	}
 
@@ -44,12 +51,13 @@ func setupTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenService, 
 		VerifyTokenExpiry:  24 * time.Hour,
 		ResetTokenExpiry:   1 * time.Hour,
 		Environment:        "test",
+		FrontendURL:        "https://app.pulsewatch.dev",
 	}
 
 	userRepo := repository.NewUserRepository(db.Pool)
 	tokenRepo := repository.NewTokenRepository(db.Pool)
 	outboxRepo := repository.NewOutboxRepository(db.Pool)
-	pwdService := service.NewPasswordService()
+	pwdService := service.NewPasswordServiceWithCost(bcrypt.MinCost)
 	tokenService := service.NewTokenService(cfg.JWTSecret, cfg.JWTAccessExpiry)
 
 	authService := service.NewAuthService(cfg, db, userRepo, tokenRepo, outboxRepo, tokenService, pwdService)
@@ -275,11 +283,13 @@ func TestAuthFlow_EndToEnd(t *testing.T) {
 	}
 
 	// -------------------------------------------------------------------------
-	// Forgot Password & Password Reset Flow
+	// Forgot Password & Password Reset Flow (including Host/Origin poisoning guard)
 	// -------------------------------------------------------------------------
 	forgotBody, _ := json.Marshal(map[string]string{"email": testEmail})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewReader(forgotBody))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.attacker.example")
+	req.Header.Set("X-Forwarded-Host", "evil.attacker.example")
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
@@ -287,7 +297,7 @@ func TestAuthFlow_EndToEnd(t *testing.T) {
 		t.Fatalf("Forgot password failed: expected 200, got %d", w.Code)
 	}
 
-	// Extract reset token from outbox payload
+	// Extract reset token from outbox payload and verify FrontendURL was NOT poisoned
 	err = db.Pool.QueryRow(context.Background(),
 		"SELECT payload FROM auth_outbox_events WHERE routing_key = 'notification.email.password_reset.requested' ORDER BY created_at DESC LIMIT 1;",
 	).Scan(&eventPayloadJSON)
@@ -297,11 +307,15 @@ func TestAuthFlow_EndToEnd(t *testing.T) {
 
 	var resetEnvelope struct {
 		Payload struct {
-			ResetToken string `json:"reset_token"`
+			ResetToken  string `json:"reset_token"`
+			FrontendURL string `json:"frontend_url"`
 		} `json:"payload"`
 	}
 	_ = json.Unmarshal(eventPayloadJSON, &resetEnvelope)
 	rawResetToken := resetEnvelope.Payload.ResetToken
+	if resetEnvelope.Payload.FrontendURL != "https://app.pulsewatch.dev" {
+		t.Fatalf("password reset FrontendURL poisoned: got %q, expected https://app.pulsewatch.dev", resetEnvelope.Payload.FrontendURL)
+	}
 
 	// Reset password with token
 	newPassword := "BrandNewPassword123!"

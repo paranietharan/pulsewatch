@@ -82,8 +82,7 @@ func TestLiveE2E_DistributedPipeline(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// Publish mock check result to RabbitMQ queue monitor.results
-	conn := rmqClient.Connection()
-	pubCh, err := conn.Channel()
+	pubCh, err := rmqClient.OpenChannel()
 	if err != nil {
 		t.Fatalf("failed to open publisher channel: %v", err)
 	}

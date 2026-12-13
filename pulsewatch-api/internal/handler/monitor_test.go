@@ -103,12 +103,37 @@ func TestMonitorDTO_Validation(t *testing.T) {
 			t.Errorf("expected uppercase WEBHOOK, got %s", req.Type)
 		}
 	})
+
+	t.Run("Blocked SSRF Webhook Alert Channel", func(t *testing.T) {
+		req := handler.CreateAlertChannelRequest{
+			Type:   "WEBHOOK",
+			Name:   "Metadata SSRF",
+			Config: json.RawMessage(`{"url":"http://169.254.169.254/latest/meta-data/"}`),
+		}
+		if err := req.Validate(); err == nil {
+			t.Fatal("expected metadata webhook URL to be rejected")
+		}
+	})
+
+	t.Run("Invalid Email Alert Channel Config", func(t *testing.T) {
+		req := handler.CreateAlertChannelRequest{
+			Type:   "EMAIL",
+			Name:   "Empty Email",
+			Config: json.RawMessage(`{"foo":"bar"}`),
+		}
+		if err := req.Validate(); err == nil {
+			t.Fatal("expected invalid email config to be rejected")
+		}
+	})
 }
 
 func setupMonitorTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenService, uuid.UUID, uuid.UUID) {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
 	if dbURL == "" {
 		dbURL = "postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable"
 	}
@@ -118,6 +143,9 @@ func setupMonitorTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenSe
 
 	db, err := database.Connect(ctx, dbURL)
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL is required in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL is not accessible (%v)", err)
 	}
 
@@ -137,8 +165,14 @@ func setupMonitorTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenSe
 	`, userA_ID, fmt.Sprintf("usera_%s@example.com", userA_ID.String()[:8]),
 		userB_ID, fmt.Sprintf("userb_%s@example.com", userB_ID.String()[:8]))
 	if err != nil {
+		db.Close()
 		t.Fatalf("failed to insert test users: %v", err)
 	}
+
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), "DELETE FROM users WHERE id IN ($1, $2);", userA_ID, userB_ID)
+		db.Close()
+	})
 
 	r := chi.NewRouter()
 	r.Route("/api/v1", func(r chi.Router) {
@@ -154,7 +188,12 @@ func setupMonitorTestApp(t *testing.T) (*chi.Mux, *database.DB, *service.TokenSe
 			r.Post("/monitors/{monitorID}/disable", monitorHandler.DisableMonitor)
 			r.Get("/monitors/{monitorID}/results", monitorHandler.GetResults)
 			r.Get("/monitors/{monitorID}/incidents", monitorHandler.GetIncidents)
+			r.Post("/monitors/{monitorID}/incidents/{incidentID}/acknowledge", monitorHandler.AcknowledgeIncident)
 			r.Get("/dashboard/summary", monitorHandler.GetDashboardSummary)
+			r.Get("/alert-channels", monitorHandler.ListAlertChannels)
+			r.Post("/alert-channels", monitorHandler.CreateAlertChannel)
+			r.Patch("/alert-channels/{channelID}", monitorHandler.UpdateAlertChannel)
+			r.Delete("/alert-channels/{channelID}", monitorHandler.DeleteAlertChannel)
 		})
 	})
 
@@ -288,6 +327,50 @@ func TestMonitorFlow_AndAuthorization(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK getting dashboard summary, got %d", w.Code)
+	}
+
+	// Invalid status filter returns 422 instead of 500
+	req = httptest.NewRequest("GET", "/api/v1/monitors?status=INVALID", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenA)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for invalid status filter, got %d", w.Code)
+	}
+
+	// User A creates a webhook alert channel with secret -> secret must be masked on response & GET
+	chBody, _ := json.Marshal(map[string]any{
+		"type":   "WEBHOOK",
+		"name":   "Ops Webhook",
+		"config": map[string]string{"url": "https://example.com/hook", "secret": "top-secret-hmac-key"},
+	})
+	req = httptest.NewRequest("POST", "/api/v1/alert-channels", bytes.NewReader(chBody))
+	req.Header.Set("Authorization", "Bearer "+tokenA)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating alert channel, got %d: %s", w.Code, w.Body.String())
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("top-secret-hmac-key")) {
+		t.Fatalf("webhook secret leaked in plaintext response: %s", w.Body.String())
+	}
+	var chA models.AlertChannel
+	_ = json.Unmarshal(w.Body.Bytes(), &chA)
+
+	// User B attempts cross-tenant IDOR binding User A's alert channel -> must fail with 422
+	idorBody, _ := json.Marshal(map[string]any{
+		"name":              "User B IDOR Attempt",
+		"url":               "https://example.com/b",
+		"alert_channel_ids": []uuid.UUID{chA.ID},
+	})
+	req = httptest.NewRequest("POST", "/api/v1/monitors", bytes.NewReader(idorBody))
+	req.Header.Set("Authorization", "Bearer "+tokenB)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 blocking cross-tenant alert_channel_ids, got %d: %s", w.Code, w.Body.String())
 	}
 
 	// User A deletes monitor -> 200 OK

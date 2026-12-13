@@ -17,11 +17,11 @@ func TestURLGuard_IsBlockedIP(t *testing.T) {
 		{"127.0.0.1", true},
 		{"::1", true},
 		{"::ffff:127.0.0.1", true},
-		{"::7f00:1", true},            // IPv4-compatible IPv6
-		{"64:ff9b::10.0.0.1", true},   // NAT64 well-known
-		{"64:ff9b::8.8.8.8", true},    // NAT64 translator blocked
-		{"2002:7f00:0001::", true},    // 6to4 encapsulating 127.0.0.1
-		{"2002:a9fe:a9fe::", true},    // 6to4 encapsulating 169.254.169.254
+		{"::7f00:1", true},          // IPv4-compatible IPv6
+		{"64:ff9b::10.0.0.1", true}, // NAT64 well-known
+		{"64:ff9b::8.8.8.8", true},  // NAT64 translator blocked
+		{"2002:7f00:0001::", true},  // 6to4 encapsulating 127.0.0.1
+		{"2002:a9fe:a9fe::", true},  // 6to4 encapsulating 169.254.169.254
 		{"10.0.0.1", true},
 		{"172.16.0.1", true},
 		{"192.168.1.1", true},

@@ -62,7 +62,10 @@ func TestCheckJobSerialization(t *testing.T) {
 func setupSchedulerTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
 	if dbURL == "" {
 		dbURL = "postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable"
 	}
@@ -72,10 +75,16 @@ func setupSchedulerTestDB(t *testing.T) *pgxpool.Pool {
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL is required in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL is not accessible (%v)", err)
 	}
 
 	if err := pool.Ping(ctx); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL ping failed in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL ping failed (%v)", err)
 	}
 

@@ -126,7 +126,40 @@ func TestProber_TimeoutAndFailure(t *testing.T) {
 	if result.Status != "DOWN" {
 		t.Errorf("expected status DOWN due to timeout, got %s", result.Status)
 	}
-	if result.ErrorMessage == "" {
-		t.Error("expected non-empty error message on timeout")
+	if !strings.Contains(result.ErrorMessage, "timed out") {
+		t.Errorf("expected timeout error message, got %q", result.ErrorMessage)
+	}
+}
+
+func TestProber_SSLCheckEnabled(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	prober := NewProberWithOptions("test-region", true, 2500)
+
+	// Self-signed cert fails when SSLCheckEnabled=true
+	strictJob := CheckJob{
+		JobID:              uuid.New(),
+		MonitorID:          uuid.New(),
+		URL:                server.URL,
+		Method:             "GET",
+		TimeoutSeconds:     5,
+		ExpectedStatusCode: 200,
+		SSLCheckEnabled:    true,
+	}
+	strictRes := prober.Execute(context.Background(), strictJob)
+	if strictRes.Status != "DOWN" {
+		t.Errorf("expected DOWN for self-signed cert when SSLCheckEnabled=true, got %s", strictRes.Status)
+	}
+
+	// Self-signed cert succeeds when SSLCheckEnabled=false
+	skipJob := strictJob
+	skipJob.JobID = uuid.New()
+	skipJob.SSLCheckEnabled = false
+	skipRes := prober.Execute(context.Background(), skipJob)
+	if skipRes.Status != "UP" {
+		t.Errorf("expected UP when SSLCheckEnabled=false, got %s (err: %s)", skipRes.Status, skipRes.ErrorMessage)
 	}
 }

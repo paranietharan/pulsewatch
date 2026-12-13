@@ -2,35 +2,35 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	contracts "pulsewatch-contracts"
 	"pulsewatch-scheduler/internal/config"
 	"pulsewatch-scheduler/internal/scheduler"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	}))
+	logger, logLevel := contracts.NewLogger("info")
 	slog.SetDefault(logger)
 
-	logger.Info("Starting PulseWatch Scheduler Service...")
-
-	// Load Configuration
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("Failed to load configuration", "error", err)
 		os.Exit(1)
 	}
+	contracts.SetLogLevel(logLevel, cfg.LogLevel)
 
-	// Connect to PostgreSQL
+	logger.Info("Starting PulseWatch Scheduler Service...")
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -56,42 +56,81 @@ func main() {
 	}
 	logger.Info("Connected to PostgreSQL successfully")
 
-	// Connect to RabbitMQ
-	rmqConn, err := amqp.Dial(cfg.RabbitMQURL)
+	rmqSession, err := contracts.DialAMQPSession(cfg.RabbitMQURL, logger)
 	if err != nil {
 		logger.Error("Failed to connect to RabbitMQ", "error", err)
 		os.Exit(1)
 	}
-	defer rmqConn.Close()
+	defer func() { _ = rmqSession.Close() }()
 	logger.Info("Connected to RabbitMQ successfully")
 
-	// Initialize Scheduler
-	sched, err := scheduler.New(dbPool, rmqConn, cfg.PollInterval, cfg.BatchSize, logger)
+	metrics := contracts.NewMetrics()
+	sched, err := scheduler.New(dbPool, rmqSession, cfg.PollInterval, cfg.BatchSize, logger, metrics)
 	if err != nil {
 		logger.Error("Failed to initialize scheduler", "error", err)
 		os.Exit(1)
 	}
-	defer sched.Close()
 
-	// Start Scheduler Loop
+	healthMux := http.NewServeMux()
+	healthMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		pCtx, pCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer pCancel()
+		if err := dbPool.Ping(pCtx); err != nil || !rmqSession.IsHealthy() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"degraded","service":"pulsewatch-scheduler"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","service":"pulsewatch-scheduler"}`))
+	})
+	healthMux.Handle("/metrics", metrics.Handler())
+
+	healthSrv := &http.Server{
+		Addr:              cfg.HealthAddr,
+		Handler:           healthMux,
+		ReadHeaderTimeout: 3 * time.Second,
+	}
+	go func() {
+		if err := healthSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("Scheduler health server stopped", "error", err)
+		}
+	}()
+
 	schedCtx, schedCancel := context.WithCancel(context.Background())
 	defer schedCancel()
 
-	go sched.Start(schedCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sched.Start(schedCtx)
+	}()
 
-	// Graceful Shutdown on SIGINT / SIGTERM
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 
 	sig := <-shutdown
-	logger.Info("Shutdown signal received, shutting down scheduler...", "signal", sig.String())
+	logger.Info("Shutdown signal received, stopping scheduler...", "signal", sig.String())
 
 	schedCancel()
 
-	// Allow current batch to complete within 5-second deadline
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 
-	<-shutdownCtx.Done()
+	select {
+	case <-done:
+		logger.Info("Scheduler sweep drained cleanly")
+	case <-time.After(10 * time.Second):
+		logger.Warn("Timed out waiting for scheduler sweep to finish")
+	}
+
+	hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer hCancel()
+	_ = healthSrv.Shutdown(hCtx)
+
 	logger.Info("PulseWatch Scheduler Service shut down gracefully")
 }

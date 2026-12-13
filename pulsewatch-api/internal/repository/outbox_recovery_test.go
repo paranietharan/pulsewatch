@@ -3,16 +3,23 @@ package repository
 import (
 	"context"
 	"errors"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestOutboxRetainsIdentityAfterFailedPublish(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL required")
+		dsn = os.Getenv("DATABASE_URL")
+	}
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("TEST_DATABASE_URL or DATABASE_URL required in CI")
+		}
+		t.Skip("TEST_DATABASE_URL or DATABASE_URL required")
 	}
 	ctx := context.Background()
 	cfg, err := pgxpool.ParseConfig(dsn)
@@ -22,9 +29,19 @@ func TestOutboxRetainsIdentityAfterFailedPublish(t *testing.T) {
 	cfg.MaxConns = 1
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		t.Fatal(err)
+		if os.Getenv("CI") == "true" {
+			t.Fatal(err)
+		}
+		t.Skipf("PostgreSQL not accessible: %v", err)
 	}
 	defer db.Close()
+	if err := db.Ping(ctx); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatal(err)
+		}
+		t.Skipf("PostgreSQL ping failed: %v", err)
+	}
+
 	_, err = db.Exec(ctx, `CREATE TEMP TABLE auth_outbox_events (LIKE public.auth_outbox_events INCLUDING ALL)`)
 	if err != nil {
 		t.Fatal(err)

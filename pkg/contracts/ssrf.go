@@ -57,16 +57,16 @@ func init() {
 	}
 
 	rawV6 := []string{
-		"::/128",        // Unspecified
-		"::1/128",       // Loopback
-		"::/96",         // Deprecated IPv4-compatible IPv6
-		"64:ff9b::/96",  // NAT64 well-known prefix (RFC 6052)
+		"::/128",         // Unspecified
+		"::1/128",        // Loopback
+		"::/96",          // Deprecated IPv4-compatible IPv6
+		"64:ff9b::/96",   // NAT64 well-known prefix (RFC 6052)
 		"64:ff9b:1::/48", // NAT64 local-use prefix (RFC 8215)
-		"100::/64",      // Discard prefix
-		"2001:db8::/32", // Documentation
-		"fc00::/7",      // Unique local address (ULA)
-		"fe80::/10",     // Link-local unicast
-		"ff00::/8",      // Multicast
+		"100::/64",       // Discard prefix
+		"2001:db8::/32",  // Documentation
+		"fc00::/7",       // Unique local address (ULA)
+		"fe80::/10",      // Link-local unicast
+		"ff00::/8",       // Multicast
 	}
 	for _, cidr := range rawV6 {
 		if _, ipNet, err := net.ParseCIDR(cidr); err == nil {

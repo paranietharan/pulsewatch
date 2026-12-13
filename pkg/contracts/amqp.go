@@ -37,8 +37,8 @@ const (
 	RoutingKeyWebhookDispatch         = "notification.webhook.dispatch"
 	RoutingKeyDeliveryOutcome         = "notification.delivery.outcome"
 
-	SchemaVersionV1 = "1.0"
-	HeaderRetryCount = "x-retry-count"
+	SchemaVersionV1           = "1.0"
+	HeaderRetryCount          = "x-retry-count"
 	DefaultMaxConsumerRetries = 3
 )
 

@@ -2,24 +2,47 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"github.com/google/uuid"
 	"os"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestCommittedReceiptSuppressesReplayAndFailuresRetry(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL with migration 009 required")
+		dsn = os.Getenv("DATABASE_URL")
 	}
-	db, err := sql.Open("postgres", dsn)
+	if dsn == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("TEST_DATABASE_URL or DATABASE_URL is required in CI")
+		}
+		t.Skip("TEST_DATABASE_URL or DATABASE_URL with migration 010 required")
+	}
+
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		t.Fatal(err)
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("connect postgres: %v", err)
+		}
+		t.Skipf("PostgreSQL not accessible: %v", err)
 	}
 	defer db.Close()
+
+	if err := db.Ping(ctx); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("ping postgres: %v", err)
+		}
+		t.Skipf("PostgreSQL ping failed: %v", err)
+	}
+
 	id := uuid.NewString()
-	ctx := context.Background()
+	t.Cleanup(func() {
+		_, _ = db.Exec(context.Background(), "DELETE FROM notification_receipts WHERE message_id = $1;", id)
+	})
+
 	calls := 0
 	send := func() deliveryResult {
 		calls++
@@ -35,6 +58,6 @@ func TestCommittedReceiptSuppressesReplayAndFailuresRetry(t *testing.T) {
 		}
 	}
 	if calls != 2 {
-		t.Fatalf("sent %d times", calls)
+		t.Fatalf("sent %d times, expected 2", calls)
 	}
 }

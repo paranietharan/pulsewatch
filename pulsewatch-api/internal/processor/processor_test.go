@@ -10,6 +10,7 @@ import (
 
 	"pulsewatch-api/internal/processor"
 	"pulsewatch-api/internal/rabbitmq"
+	"pulsewatch-api/internal/repository"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,7 +19,10 @@ import (
 func setupTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = os.Getenv("DATABASE_URL")
+	}
 	if dbURL == "" {
 		dbURL = "postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable"
 	}
@@ -28,10 +32,16 @@ func setupTestDB(t *testing.T) *pgxpool.Pool {
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL is required in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL is not accessible (%v)", err)
 	}
 
 	if err := pool.Ping(ctx); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("PostgreSQL ping failed in CI: %v", err)
+		}
 		t.Skipf("Skipping integration test: PostgreSQL ping failed (%v)", err)
 	}
 
@@ -240,4 +250,111 @@ func TestResultProcessor_IncidentLifecycleAndThresholds(t *testing.T) {
 		t.Fatalf("expected two durable alerts, got %d: %v", pending, err)
 	}
 
+	// Verify MonitorURL is populated in resolved email outbox payload
+	var resolvedURL string
+	if err := pool.QueryRow(ctx, `SELECT payload->>'monitor_url' FROM auth_outbox_events WHERE
+		payload->>'monitor_id'=$1 AND routing_key='notification.email.incident.resolved' LIMIT 1`, monitorID.String()).Scan(&resolvedURL); err != nil {
+		t.Fatalf("failed to read resolved monitor_url: %v", err)
+	}
+	if resolvedURL != "https://example.com" {
+		t.Errorf("expected resolved email monitor_url https://example.com, got %q", resolvedURL)
+	}
+
+	// Verify real rolling uptime_24h was calculated (2 DOWN + 2 UP = 50.00%)
+	var uptime24h float64
+	if err := pool.QueryRow(ctx, "SELECT uptime_24h FROM monitors WHERE id = $1;", monitorID).Scan(&uptime24h); err != nil {
+		t.Fatalf("failed to query uptime_24h: %v", err)
+	}
+	if uptime24h != 50.00 {
+		t.Errorf("expected uptime_24h = 50.00, got %.2f", uptime24h)
+	}
+}
+
+func TestResultProcessor_DeletedMonitorDegradedAndPauseResume(t *testing.T) {
+	pool := setupTestDB(t)
+	defer pool.Close()
+
+	ctx := context.Background()
+	proc := processor.NewResultProcessor(pool, nil, slog.Default())
+
+	// 1. Deleted/non-existent monitor must NOT return FK violation error
+	if err := proc.ProcessResult(ctx, rabbitmq.CheckResult{
+		JobID:          uuid.New(),
+		MonitorID:      uuid.New(),
+		Status:         "DOWN",
+		StatusCode:     500,
+		ResponseTimeMs: 100,
+		CheckedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("expected nil error discarding check for deleted monitor, got: %v", err)
+	}
+
+	// Setup monitor for DEGRADED & pause/resume verification
+	userID := uuid.New()
+	monitorID := uuid.New()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO users (id, first_name, last_name, email, password_hash, role, is_active, is_verified)
+		VALUES ($1, 'Deg', 'Test', $2, 'hash', 'USER'::user_role, true, true);
+	`, userID, fmt.Sprintf("deg_%s@example.com", userID.String()[:8]))
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO monitors (id, user_id, name, url, method, interval_seconds, timeout_seconds,
+			expected_status_code, failure_threshold, recovery_threshold, status, is_active)
+		VALUES ($1, $2, 'Degraded Site', 'https://slow.example.com', 'GET'::http_method, 60, 10,
+			200, 1, 1, 'UP'::monitor_status, true);
+	`, monitorID, userID)
+	if err != nil {
+		t.Fatalf("insert monitor: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM auth_outbox_events WHERE payload->>'monitor_id'=$1", monitorID.String())
+		_, _ = pool.Exec(context.Background(), "DELETE FROM monitors WHERE id = $1;", monitorID)
+		_, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1;", userID)
+	})
+
+	// 2. DEGRADED result sets status to DEGRADED without opening a false DOWN incident
+	now := time.Now().UTC()
+	if err := proc.ProcessResult(ctx, rabbitmq.CheckResult{
+		JobID:          uuid.New(),
+		MonitorID:      monitorID,
+		Status:         "DEGRADED",
+		StatusCode:     200,
+		ResponseTimeMs: 3200,
+		ErrorMessage:   "High response latency: 3200ms",
+		CheckedAt:      now,
+	}); err != nil {
+		t.Fatalf("process degraded: %v", err)
+	}
+	var st string
+	var openInc int
+	_ = pool.QueryRow(ctx, "SELECT status FROM monitors WHERE id = $1;", monitorID).Scan(&st)
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM incidents WHERE monitor_id = $1 AND status = 'OPEN';", monitorID).Scan(&openInc)
+	if st != "DEGRADED" {
+		t.Errorf("expected DEGRADED status, got %s", st)
+	}
+	if openInc != 0 {
+		t.Errorf("DEGRADED must not open a DOWN outage incident, got %d", openInc)
+	}
+
+	// 3. DOWN opens incident, then pausing monitor via SetEnabled(false) resolves open incident cleanly
+	if err := proc.ProcessResult(ctx, rabbitmq.CheckResult{
+		JobID:          uuid.New(),
+		MonitorID:      monitorID,
+		Status:         "DOWN",
+		StatusCode:     503,
+		ResponseTimeMs: 120,
+		CheckedAt:      now.Add(1 * time.Second),
+	}); err != nil {
+		t.Fatalf("process down: %v", err)
+	}
+	monitorRepo := repository.NewMonitorRepository(pool)
+	if err := monitorRepo.SetEnabled(ctx, monitorID, userID, false); err != nil {
+		t.Fatalf("disable monitor: %v", err)
+	}
+	_ = pool.QueryRow(ctx, "SELECT COUNT(*) FROM incidents WHERE monitor_id = $1 AND status IN ('OPEN','ACKNOWLEDGED');", monitorID).Scan(&openInc)
+	if openInc != 0 {
+		t.Fatalf("expected 0 active incidents after pausing monitor, got %d", openInc)
+	}
 }
