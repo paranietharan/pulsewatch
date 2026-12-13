@@ -1,15 +1,51 @@
 MODULES := pkg/contracts pulse-watch-db pulsewatch-api pulsewatch-scheduler pulsewatch-probe-worker pulsewatch-notification-service
+INFRA_SERVICES := postgres rabbitmq mailpit
+APP_SERVICES := api scheduler probe-worker notification-service
 
-.PHONY: up down infra migrate-up migrate-down migrate-status lint build test test-short tidy
+.PHONY: help up up-migrate up-no-migrate infra infra-migrate infra-no-migrate down down-volumes migrate-up migrate-down migrate-status lint build test test-short tidy
 
-up:
+help:
+	@echo "Available targets:"
+	@echo "  up               Start all services and infra WITH DB migrations"
+	@echo "  up-migrate       Alias for 'up' (all services + infra + DB migrations)"
+	@echo "  up-no-migrate    Start all services and infra WITHOUT running DB migrations"
+	@echo "  infra            Start infra only (postgres, rabbitmq, mailpit) WITHOUT DB migrations"
+	@echo "  infra-no-migrate Alias for 'infra'"
+	@echo "  infra-migrate    Start infra only and run DB migrations"
+	@echo "  down             Stop and remove containers"
+	@echo "  down-volumes     Stop and remove containers and volumes"
+	@echo "  migrate-up       Apply pending migrations from host"
+	@echo "  migrate-down     Roll back the last migration from host"
+	@echo "  migrate-status   Print current migration version from host"
+	@echo "  lint             Check gofmt and run go vet across all modules"
+	@echo "  build            Build all Go modules"
+	@echo "  test             Run full test suite with -race"
+	@echo "  test-short       Run unit tests only (-short -race)"
+	@echo "  tidy             Tidy all go.mod files and sync go.work"
+
+up: up-migrate
+
+up-migrate:
 	docker compose up --build -d
+
+up-no-migrate:
+	docker compose up -d --wait $(INFRA_SERVICES)
+	docker compose up --build -d --no-deps $(APP_SERVICES)
+
+infra: infra-no-migrate
+
+infra-no-migrate:
+	docker compose up -d --wait $(INFRA_SERVICES)
+
+infra-migrate:
+	docker compose up -d --wait $(INFRA_SERVICES)
+	docker compose up --build --no-deps --exit-code-from migrator migrator
 
 down:
 	docker compose down
 
-infra:
-	docker compose up -d --wait postgres rabbitmq mailpit
+down-volumes:
+	docker compose down -v
 
 migrate-up:
 	go run pulse-watch-db/main.go up
