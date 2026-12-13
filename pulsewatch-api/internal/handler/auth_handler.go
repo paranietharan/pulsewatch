@@ -3,10 +3,8 @@ package handler
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"pulsewatch-api/internal/config"
@@ -19,21 +17,35 @@ import (
 type AuthHandler struct {
 	authService *service.AuthService
 	cfg         *config.Config
+	logger      *slog.Logger
 }
 
-func NewAuthHandler(authService *service.AuthService, cfg *config.Config) *AuthHandler {
+func NewAuthHandler(authService *service.AuthService, cfg *config.Config, loggers ...*slog.Logger) *AuthHandler {
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
 	return &AuthHandler{
 		authService: authService,
 		cfg:         cfg,
+		logger:      logger,
 	}
+}
+
+func (h *AuthHandler) logInternalError(r *http.Request, msg string, err error) {
+	h.logger.Error(msg,
+		"request_id", middleware.GetRequestID(r.Context()),
+		"method", r.Method,
+		"path", r.URL.Path,
+		"error", err,
+	)
 }
 
 // Signup handles user registration.
 // POST /api/v1/auth/signup
 func (h *AuthHandler) Signup(w http.ResponseWriter, r *http.Request) {
 	var req SignupRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -43,22 +55,22 @@ func (h *AuthHandler) Signup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := h.authService.Signup(r.Context(), service.SignupParams{
-		FirstName:   req.FirstName,
-		LastName:    req.LastName,
-		Email:       req.Email,
-		Password:    req.Password,
-		FrontendURL: getRequestBaseURL(r),
+		FirstName: req.FirstName,
+		LastName:  req.LastName,
+		Email:     req.Email,
+		Password:  req.Password,
 	})
 	if err != nil {
 		if errors.Is(err, repository.ErrUserAlreadyExists) {
 			JSONError(w, http.StatusConflict, "user_exists", "An account with this email address already exists")
 			return
 		}
+		h.logInternalError(r, "Signup failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "Failed to create account")
 		return
 	}
 
-	JSON(w, http.StatusCreated, map[string]interface{}{
+	JSON(w, http.StatusCreated, map[string]any{
 		"message": "Account created successfully. Please check your email to verify your account.",
 		"user":    user,
 	})
@@ -68,8 +80,7 @@ func (h *AuthHandler) Signup(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/login
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -95,20 +106,22 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 			JSONError(w, http.StatusForbidden, "account_disabled", err.Error())
 			return
 		}
+		h.logInternalError(r, "Login failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "An error occurred during authentication")
 		return
 	}
 
-	// Set HttpOnly refresh token cookie
 	h.setRefreshTokenCookie(w, resp.RefreshToken, h.cfg.RefreshTokenExpiry)
-
 	JSON(w, http.StatusOK, resp)
 }
 
 // Refresh issues a new access token and rotated refresh token.
 // POST /api/v1/auth/refresh
 func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
-	refreshToken := h.getRefreshToken(r)
+	refreshToken, ok := h.getRefreshToken(w, r)
+	if !ok {
+		return
+	}
 	if refreshToken == "" {
 		JSONError(w, http.StatusUnauthorized, "missing_token", "Refresh token is missing")
 		return
@@ -134,6 +147,7 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 			JSONError(w, http.StatusUnauthorized, "invalid_token", "Refresh token is invalid or expired")
 			return
 		}
+		h.logInternalError(r, "RefreshToken failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "Failed to refresh authentication tokens")
 		return
 	}
@@ -145,9 +159,14 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 // Logout revokes the active refresh token and clears authentication cookies.
 // POST /api/v1/auth/logout
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
-	refreshToken := h.getRefreshToken(r)
+	refreshToken, ok := h.getRefreshToken(w, r)
+	if !ok {
+		return
+	}
 	if refreshToken != "" {
-		_ = h.authService.Logout(r.Context(), refreshToken)
+		if err := h.authService.Logout(r.Context(), refreshToken); err != nil {
+			h.logInternalError(r, "Logout token revocation failed", err)
+		}
 	}
 
 	h.clearRefreshTokenCookie(w)
@@ -169,11 +188,12 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 			JSONError(w, http.StatusNotFound, "user_not_found", "User account not found")
 			return
 		}
+		h.logInternalError(r, "GetCurrentUser failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "Failed to load user profile")
 		return
 	}
 
-	JSON(w, http.StatusOK, map[string]interface{}{
+	JSON(w, http.StatusOK, map[string]any{
 		"user": user,
 	})
 }
@@ -182,8 +202,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/forgot-password
 func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	var req ForgotPasswordRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -192,9 +211,10 @@ func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = h.authService.ForgotPassword(r.Context(), req.Email, getRequestBaseURL(r))
+	if err := h.authService.ForgotPassword(r.Context(), req.Email); err != nil {
+		h.logInternalError(r, "ForgotPassword failed", err)
+	}
 
-	// Return generic message to prevent account enumeration
 	JSONMessage(w, http.StatusOK, "If an account exists with that email address, password reset instructions have been sent.")
 }
 
@@ -202,8 +222,7 @@ func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/reset-password
 func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	var req ResetPasswordRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -217,6 +236,7 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 			JSONError(w, http.StatusBadRequest, "invalid_token", "Password reset token is invalid, expired, or already used")
 			return
 		}
+		h.logInternalError(r, "ResetPassword failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "Failed to reset password")
 		return
 	}
@@ -228,8 +248,7 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/verify-email
 func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	var req VerifyEmailRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -243,6 +262,7 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 			JSONError(w, http.StatusBadRequest, "invalid_token", "Verification token is invalid, expired, or already consumed")
 			return
 		}
+		h.logInternalError(r, "VerifyEmail failed", err)
 		JSONError(w, http.StatusInternalServerError, "server_error", "Failed to verify email address")
 		return
 	}
@@ -254,8 +274,7 @@ func (h *AuthHandler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 // POST /api/v1/auth/resend-verification
 func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request) {
 	var req ResendVerificationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		JSONError(w, http.StatusBadRequest, "invalid_json", "Malformed JSON request body")
+	if !DecodeJSON(w, r, &req) {
 		return
 	}
 
@@ -264,55 +283,30 @@ func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	_ = h.authService.ResendVerification(r.Context(), req.Email, getRequestBaseURL(r))
+	if err := h.authService.ResendVerification(r.Context(), req.Email); err != nil {
+		h.logInternalError(r, "ResendVerification failed", err)
+	}
 
-	// Generic response preventing enumeration
 	JSONMessage(w, http.StatusOK, "If an unverified account exists with that email address, a new verification link has been sent.")
 }
 
-func getRequestBaseURL(r *http.Request) string {
-	origin := r.Header.Get("Origin")
-	if origin != "" {
-		return strings.TrimRight(origin, "/")
-	}
-	referer := r.Header.Get("Referer")
-	if referer != "" {
-		if u, err := url.Parse(referer); err == nil && u.Host != "" {
-			return fmt.Sprintf("%s://%s", u.Scheme, u.Host)
-		}
-	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		if r.TLS != nil {
-			proto = "https"
-		} else {
-			proto = "http"
-		}
-	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	if host != "" {
-		return fmt.Sprintf("%s://%s", proto, host)
-	}
-	return ""
-}
-
-// -----------------------------------------------------------------------------
-// Cookie Helpers
-// -----------------------------------------------------------------------------
-
-func (h *AuthHandler) getRefreshToken(r *http.Request) string {
-	// Check HttpOnly cookie
+func (h *AuthHandler) getRefreshToken(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if cookie, err := r.Cookie("refresh_token"); err == nil && cookie.Value != "" {
-		return cookie.Value
+		return cookie.Value, true
 	}
-
-	// Check JSON request body
+	if r.Body == nil || r.ContentLength == 0 {
+		return "", true
+	}
 	var req RefreshTokenRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	return req.RefreshToken
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			JSONError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds maximum allowed size")
+			return "", false
+		}
+		return "", true
+	}
+	return req.RefreshToken, true
 }
 
 func (h *AuthHandler) setRefreshTokenCookie(w http.ResponseWriter, token string, duration time.Duration) {

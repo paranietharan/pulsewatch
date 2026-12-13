@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	ExchangeName         = "pulsewatch.direct"
-	EmailQueue           = "notifications.email"
-	WebhookQueue         = "notifications.webhook"
-	DeliveryOutcomeQueue = "notifications.delivery_outcome"
+	ExchangeName = "pulsewatch.direct"
+	EmailQueue   = "notifications.email"
+	WebhookQueue = "notifications.webhook"
 
 	RoutingKeyEmailVerification       = "notification.email.verification.requested"
 	RoutingKeyEmailPasswordReset      = "notification.email.password_reset.requested"

@@ -10,7 +10,9 @@ import (
 	"pulsewatch-api/internal/models"
 )
 
-// OutboxRepository manages database operations for transactional outbox events.
+const MaxOutboxRetries = 15
+
+// OutboxRepository manages database operations for transactional outbox events and data retention.
 type OutboxRepository struct {
 	pool *pgxpool.Pool
 }
@@ -19,7 +21,7 @@ func NewOutboxRepository(pool *pgxpool.Pool) *OutboxRepository {
 	return &OutboxRepository{pool: pool}
 }
 
-// Create inserts a new outbox event within a transaction.
+// Create inserts a new outbox event within an optional transaction.
 func (r *OutboxRepository) Create(ctx context.Context, tx pgx.Tx, event *models.OutboxEvent) error {
 	query := `
 		INSERT INTO auth_outbox_events (event_type, routing_key, payload, status)
@@ -39,33 +41,136 @@ func (r *OutboxRepository) Create(ctx context.Context, tx pgx.Tx, event *models.
 	return nil
 }
 
-// DispatchOne holds the claim until the matching confirmation is persisted.
-// If the connection dies after broker acceptance, redelivery uses the same ID.
+// ClaimBatch atomically leases up to limit due outbox events for 30 seconds in a short transaction,
+// allowing the caller to publish to RabbitMQ without holding open a database transaction across network I/O.
+func (r *OutboxRepository) ClaimBatch(ctx context.Context, limit int) ([]models.OutboxEvent, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	query := `
+		WITH claimed AS (
+			SELECT id
+			FROM auth_outbox_events
+			WHERE status = 'PENDING'
+			  AND ready_at <= NOW()
+			ORDER BY ready_at ASC, created_at ASC, id ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE auth_outbox_events e
+		SET ready_at = NOW() + INTERVAL '30 seconds'
+		FROM claimed c
+		WHERE e.id = c.id
+		RETURNING e.id, e.event_type, e.routing_key, e.payload, e.retry_count;
+	`
+	rows, err := r.pool.Query(ctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim outbox batch: %w", err)
+	}
+	defer rows.Close()
+
+	var events []models.OutboxEvent
+	for rows.Next() {
+		var evt models.OutboxEvent
+		if err := rows.Scan(&evt.ID, &evt.EventType, &evt.RoutingKey, &evt.Payload, &evt.RetryCount); err != nil {
+			return nil, fmt.Errorf("scan claimed outbox event: %w", err)
+		}
+		events = append(events, evt)
+	}
+	return events, rows.Err()
+}
+
+// MarkPublished finalizes a successfully broker-confirmed outbox event.
+func (r *OutboxRepository) MarkPublished(ctx context.Context, evt models.OutboxEvent) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE auth_outbox_events
+		SET status = 'PUBLISHED',
+		    published_at = NOW(),
+		    error_message = NULL
+		WHERE id = $1;
+	`, evt.ID)
+	if err != nil {
+		return fmt.Errorf("mark outbox event published: %w", err)
+	}
+	return nil
+}
+
+// MarkPublishFailure increments retry_count and schedules exponential backoff, or transitions to FAILED after MaxOutboxRetries.
+func (r *OutboxRepository) MarkPublishFailure(ctx context.Context, evt models.OutboxEvent, pubErr error) error {
+	errMsg := ""
+	if pubErr != nil {
+		errMsg = pubErr.Error()
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE auth_outbox_events
+		SET retry_count = retry_count + 1,
+		    status = CASE WHEN retry_count + 1 >= $3 THEN 'FAILED' ELSE 'PENDING' END,
+		    ready_at = NOW() + LEAST(300, POWER(2, LEAST(retry_count, 9))) * INTERVAL '1 second',
+		    error_message = $2
+		WHERE id = $1;
+	`, evt.ID, errMsg, MaxOutboxRetries)
+	if err != nil {
+		return fmt.Errorf("record outbox publish failure: %w", err)
+	}
+	return nil
+}
+
+// DispatchOne claims a single due event via a short lease transaction, publishes outside any open DB transaction,
+// and persists the outcome. Preserves stable message identity across retries.
 func (r *OutboxRepository) DispatchOne(ctx context.Context, publish func(context.Context, string, []byte, string) error) (bool, error) {
-	var found bool
-	var publishErr error
-	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		var event models.OutboxEvent
-		err := tx.QueryRow(ctx, `SELECT id,routing_key,payload FROM auth_outbox_events
-            WHERE status='PENDING' AND ready_at<=now() ORDER BY created_at,id
-            LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&event.ID, &event.RoutingKey, &event.Payload)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+	batch, err := r.ClaimBatch(ctx, 1)
+	if err != nil {
+		return false, err
+	}
+	if len(batch) == 0 {
+		return false, nil
+	}
+	evt := batch[0]
+	pubErr := publish(ctx, evt.RoutingKey, evt.Payload, evt.ID.String())
+	if pubErr != nil {
+		markErr := r.MarkPublishFailure(ctx, evt, pubErr)
+		return true, errors.Join(markErr, pubErr)
+	}
+	if err := r.MarkPublished(ctx, evt); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// PruneExpiredData deletes aged heartbeats, published outbox records, delivered notification receipts, and expired auth tokens.
+func (r *OutboxRepository) PruneExpiredData(ctx context.Context, heartbeatRetentionDays int) error {
+	if heartbeatRetentionDays < 1 {
+		heartbeatRetentionDays = 30
+	}
+	queries := []struct {
+		sql  string
+		args []any
+	}{
+		{
+			sql:  "DELETE FROM heartbeats WHERE checked_at < NOW() - ($1 * INTERVAL '1 day');",
+			args: []any{heartbeatRetentionDays},
+		},
+		{
+			sql: "DELETE FROM auth_outbox_events WHERE status = 'PUBLISHED' AND published_at < NOW() - INTERVAL '7 days';",
+		},
+		{
+			sql: "DELETE FROM notification_receipts WHERE status = 'DELIVERED' AND delivered_at < NOW() - INTERVAL '7 days';",
+		},
+		{
+			sql: "DELETE FROM refresh_tokens WHERE expires_at < NOW() - INTERVAL '1 day';",
+		},
+		{
+			sql: "DELETE FROM email_verification_tokens WHERE expires_at < NOW() - INTERVAL '1 day';",
+		},
+		{
+			sql: "DELETE FROM password_reset_tokens WHERE expires_at < NOW() - INTERVAL '1 day';",
+		},
+	}
+
+	for _, q := range queries {
+		if _, err := r.pool.Exec(ctx, q.sql, q.args...); err != nil {
+			return fmt.Errorf("retention cleanup query failed: %w", err)
 		}
-		if err != nil {
-			return err
-		}
-		found = true
-		publishErr = publish(ctx, event.RoutingKey, event.Payload, event.ID.String())
-		if publishErr != nil {
-			_, err = tx.Exec(ctx, `UPDATE auth_outbox_events SET retry_count=retry_count+1,
-                ready_at=now()+LEAST(300,POWER(2,LEAST(retry_count,9))) * interval '1 second',
-                error_message=$2 WHERE id=$1`, event.ID, publishErr.Error())
-		} else {
-			_, err = tx.Exec(ctx, `UPDATE auth_outbox_events SET status='PUBLISHED',published_at=now(),
-              error_message=NULL WHERE id=$1`, event.ID)
-		}
-		return err
-	})
-	return found, errors.Join(err, publishErr)
+	}
+	return nil
 }

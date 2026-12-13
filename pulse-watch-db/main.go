@@ -15,18 +15,11 @@ import (
 )
 
 func main() {
-	_ = godotenv.Load(".env", "../.env")
+	_ = godotenv.Load(".env", "../.env", "../../.env")
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
-			getEnv("POSTGRES_USER", "pulsewatch"),
-			getEnv("POSTGRES_PASSWORD", "pulsewatch_secret"),
-			getEnv("POSTGRES_HOST", "localhost"),
-			getEnv("POSTGRES_PORT", "5432"),
-			getEnv("POSTGRES_DB", "pulsewatch"),
-			getEnv("POSTGRES_SSLMODE", "disable"),
-		)
+	dbURL, err := resolveDatabaseURL()
+	if err != nil {
+		log.Fatalf("Configuration error: %v", err)
 	}
 
 	migrationsDir := findMigrationsDir()
@@ -34,7 +27,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize migration driver: %v", err)
 	}
-	defer m.Close()
+	defer func() {
+		srcErr, dbErr := m.Close()
+		if srcErr != nil {
+			log.Printf("Warning closing migration source: %v", srcErr)
+		}
+		if dbErr != nil {
+			log.Printf("Warning closing migration database connection: %v", dbErr)
+		}
+	}()
 
 	command := "up"
 	if len(os.Args) > 1 {
@@ -100,6 +101,22 @@ func main() {
 	}
 }
 
+func resolveDatabaseURL() (string, error) {
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		return dbURL, nil
+	}
+	user := os.Getenv("POSTGRES_USER")
+	pass := os.Getenv("POSTGRES_PASSWORD")
+	dbName := os.Getenv("POSTGRES_DB")
+	if user == "" || pass == "" || dbName == "" {
+		return "", errors.New("DATABASE_URL (or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB) must be set")
+	}
+	host := getEnv("POSTGRES_HOST", "localhost")
+	port := getEnv("POSTGRES_PORT", "5432")
+	sslMode := getEnv("POSTGRES_SSLMODE", "disable")
+	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s", user, pass, host, port, dbName, sslMode), nil
+}
+
 func getEnv(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
@@ -115,12 +132,14 @@ func findMigrationsDir() string {
 	}
 	for _, c := range candidates {
 		if stat, err := os.Stat(c); err == nil && stat.IsDir() {
-			abs, err := filepath.Abs(c)
-			if err == nil {
+			if abs, err := filepath.Abs(c); err == nil {
 				return abs
 			}
 		}
 	}
-	abs, _ := filepath.Abs("migrations")
+	abs, err := filepath.Abs("migrations")
+	if err != nil {
+		return "migrations"
+	}
 	return abs
 }

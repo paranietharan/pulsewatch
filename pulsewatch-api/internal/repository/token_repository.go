@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	ErrTokenNotFound = errors.New("token not found")
-	ErrTokenConsumed = errors.New("token already consumed")
-	ErrTokenExpired  = errors.New("token expired")
+	ErrTokenNotFound       = errors.New("token not found")
+	ErrTokenConsumed       = errors.New("token already consumed")
+	ErrTokenExpired        = errors.New("token expired")
+	ErrTokenAlreadyRevoked = errors.New("token already revoked")
 )
 
 // TokenRepository handles persistence for refresh tokens, verification tokens, and reset tokens.
@@ -83,12 +84,13 @@ func (r *TokenRepository) GetRefreshTokenByHash(ctx context.Context, tokenHash s
 	return &rt, nil
 }
 
-// RevokeRefreshToken marks a specific refresh token as revoked.
+// RevokeRefreshToken atomically marks an active refresh token as revoked.
+// Returns ErrTokenAlreadyRevoked if the token exists but was already revoked concurrently.
 func (r *TokenRepository) RevokeRefreshToken(ctx context.Context, tx pgx.Tx, tokenHash string) error {
 	query := `
 		UPDATE refresh_tokens
 		SET is_revoked = TRUE, revoked_at = $1
-		WHERE token_hash = $2;
+		WHERE token_hash = $2 AND is_revoked = FALSE;
 	`
 	now := time.Now().UTC()
 	var (
@@ -104,6 +106,16 @@ func (r *TokenRepository) RevokeRefreshToken(ctx context.Context, tx pgx.Tx, tok
 		return fmt.Errorf("failed to revoke refresh token: %w", err)
 	}
 	if res.RowsAffected() == 0 {
+		var exists bool
+		checkSQL := "SELECT EXISTS(SELECT 1 FROM refresh_tokens WHERE token_hash = $1);"
+		if tx != nil {
+			_ = tx.QueryRow(ctx, checkSQL, tokenHash).Scan(&exists)
+		} else {
+			_ = r.pool.QueryRow(ctx, checkSQL, tokenHash).Scan(&exists)
+		}
+		if exists {
+			return ErrTokenAlreadyRevoked
+		}
 		return ErrTokenNotFound
 	}
 	return nil

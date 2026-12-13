@@ -16,7 +16,14 @@ const (
 	UserIDKey    contextKey = "userID"
 	UserEmailKey contextKey = "userEmail"
 	UserRoleKey  contextKey = "userRole"
+	RequestIDKey contextKey = "requestID"
 )
+
+func writeUnauthorizedJSON(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"unauthorized","message":"` + msg + `"}`))
+}
 
 // AuthMiddleware validates JWT Bearer tokens and attaches claims to the request context.
 func AuthMiddleware(tokenService *service.TokenService) func(http.Handler) http.Handler {
@@ -24,23 +31,22 @@ func AuthMiddleware(tokenService *service.TokenService) func(http.Handler) http.
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
-				http.Error(w, `{"error":"unauthorized","message":"missing authorization header"}`, http.StatusUnauthorized)
+				writeUnauthorizedJSON(w, "missing authorization header")
 				return
 			}
 
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-				http.Error(w, `{"error":"unauthorized","message":"invalid authorization header format"}`, http.StatusUnauthorized)
+				writeUnauthorizedJSON(w, "invalid authorization header format")
 				return
 			}
 
 			claims, err := tokenService.ValidateAccessToken(parts[1])
 			if err != nil {
-				http.Error(w, `{"error":"unauthorized","message":"invalid or expired access token"}`, http.StatusUnauthorized)
+				writeUnauthorizedJSON(w, "invalid or expired access token")
 				return
 			}
 
-			// Store in context
 			ctx := context.WithValue(r.Context(), UserIDKey, claims.UserID)
 			ctx = context.WithValue(ctx, UserEmailKey, claims.Email)
 			ctx = context.WithValue(ctx, UserRoleKey, claims.Role)

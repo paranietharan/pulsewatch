@@ -1,11 +1,11 @@
 # Configuration
 
-Copy `.env.example` to `.env` for Docker Compose and adjust the values for your environment. Compose sets container-specific connection addresses; host processes use the connection URLs configured for the host. See the service READMEs and `.env.example` for additional options.
+Copy `.env.example` to `.env` for Docker Compose and adjust the values for your environment. Compose sets container-specific connection addresses; host processes use the connection URLs configured for the host. See `.env.example` for additional options.
 
 ### PostgreSQL
 | Variable | Example Value | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | `postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable` | PostgreSQL connection URI used by the API, scheduler, and migration runner |
+| `DATABASE_URL` | `postgres://pulsewatch:pulsewatch_secret@localhost:5432/pulsewatch?sslmode=disable` | PostgreSQL connection URI used by the API, scheduler, notification service, and migration runner |
 | `POSTGRES_USER` | `pulsewatch` | PostgreSQL user |
 | `POSTGRES_PASSWORD` | `pulsewatch_secret` | PostgreSQL password |
 | `POSTGRES_DB` | `pulsewatch` | Database name |

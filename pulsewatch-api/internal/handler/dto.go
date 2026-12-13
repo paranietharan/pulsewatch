@@ -6,6 +6,24 @@ import (
 	"strings"
 )
 
+func validateBareEmail(raw string) (string, error) {
+	clean := strings.TrimSpace(strings.ToLower(raw))
+	if clean == "" {
+		return "", errors.New("email is required")
+	}
+	if len(clean) > 255 {
+		return "", errors.New("email must not exceed 255 characters")
+	}
+	if strings.ContainsAny(clean, "\r\n") {
+		return "", errors.New("invalid email address format")
+	}
+	parsed, err := mail.ParseAddress(clean)
+	if err != nil || !strings.EqualFold(parsed.Address, clean) {
+		return "", errors.New("invalid email address format")
+	}
+	return clean, nil
+}
+
 type SignupRequest struct {
 	FirstName string `json:"first_name"`
 	LastName  string `json:"last_name"`
@@ -16,22 +34,31 @@ type SignupRequest struct {
 func (r *SignupRequest) Validate() error {
 	r.FirstName = strings.TrimSpace(r.FirstName)
 	r.LastName = strings.TrimSpace(r.LastName)
-	r.Email = strings.TrimSpace(strings.ToLower(r.Email))
 
 	if r.FirstName == "" {
 		return errors.New("first_name is required")
 	}
-	if r.Email == "" {
-		return errors.New("email is required")
+	if len(r.FirstName) > 100 {
+		return errors.New("first_name must not exceed 100 characters")
 	}
-	if _, err := mail.ParseAddress(r.Email); err != nil {
-		return errors.New("invalid email address format")
+	if len(r.LastName) > 100 {
+		return errors.New("last_name must not exceed 100 characters")
 	}
+	if strings.ContainsAny(r.FirstName, "\r\n") || strings.ContainsAny(r.LastName, "\r\n") {
+		return errors.New("name must not contain newline characters")
+	}
+
+	email, err := validateBareEmail(r.Email)
+	if err != nil {
+		return err
+	}
+	r.Email = email
+
 	if len(r.Password) < 8 {
 		return errors.New("password must be at least 8 characters long")
 	}
-	if len(r.Password) > 72 { // bcrypt limit is 72 bytes
-		return errors.New("password must not exceed 72 characters")
+	if len(r.Password) > 72 {
+		return errors.New("password must not exceed 72 bytes")
 	}
 	return nil
 }
@@ -46,8 +73,14 @@ func (r *LoginRequest) Validate() error {
 	if r.Email == "" {
 		return errors.New("email is required")
 	}
+	if len(r.Email) > 255 {
+		return errors.New("email must not exceed 255 characters")
+	}
 	if r.Password == "" {
 		return errors.New("password is required")
+	}
+	if len(r.Password) > 72 {
+		return errors.New("password must not exceed 72 bytes")
 	}
 	return nil
 }
@@ -61,13 +94,11 @@ type ForgotPasswordRequest struct {
 }
 
 func (r *ForgotPasswordRequest) Validate() error {
-	r.Email = strings.TrimSpace(strings.ToLower(r.Email))
-	if r.Email == "" {
-		return errors.New("email is required")
+	email, err := validateBareEmail(r.Email)
+	if err != nil {
+		return err
 	}
-	if _, err := mail.ParseAddress(r.Email); err != nil {
-		return errors.New("invalid email address format")
-	}
+	r.Email = email
 	return nil
 }
 
@@ -89,7 +120,7 @@ func (r *ResetPasswordRequest) Validate() error {
 		return errors.New("password must be at least 8 characters long")
 	}
 	if len(r.NewPassword) > 72 {
-		return errors.New("password must not exceed 72 characters")
+		return errors.New("password must not exceed 72 bytes")
 	}
 	return nil
 }
@@ -111,12 +142,10 @@ type ResendVerificationRequest struct {
 }
 
 func (r *ResendVerificationRequest) Validate() error {
-	r.Email = strings.TrimSpace(strings.ToLower(r.Email))
-	if r.Email == "" {
-		return errors.New("email is required")
+	email, err := validateBareEmail(r.Email)
+	if err != nil {
+		return err
 	}
-	if _, err := mail.ParseAddress(r.Email); err != nil {
-		return errors.New("invalid email address format")
-	}
+	r.Email = email
 	return nil
 }
