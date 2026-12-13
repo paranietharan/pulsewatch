@@ -51,12 +51,8 @@ pulsewatch/
 ├── go.work                            # Go workspace coordinating all 6 modules
 ├── AGENTS.md                          # AI agent development rules & guidelines (this file)
 ├── README.md                          # Concise project overview and verified architecture diagram
-├── docs/                              # Verified architecture SVG and reference documentation
-│   ├── api.md
-│   ├── architecture.md
-│   ├── architecture.svg
-│   ├── configuration.md
-│   └── getting-started.md
+├── docs/                              # Verified architecture diagram
+│   └── architecture.svg
 ├── pkg/contracts/                     # Shared AMQP topology/session, event schemas, SSRF URLGuard, logging, metrics
 ├── pulse-watch-db/                    # PostgreSQL schema migrations (001–007) and Go migration CLI
 ├── pulsewatch-api/                    # Go REST API, transactional outbox dispatcher, and result/incident processor
