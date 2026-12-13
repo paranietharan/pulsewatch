@@ -58,7 +58,7 @@ pulsewatch/
 │   ├── configuration.md
 │   └── getting-started.md
 ├── pkg/contracts/                     # Shared AMQP topology/session, event schemas, SSRF URLGuard, logging, metrics
-├── pulse-watch-db/                    # PostgreSQL schema migrations (001–010) and Go migration CLI
+├── pulse-watch-db/                    # PostgreSQL schema migrations (001–007) and Go migration CLI
 ├── pulsewatch-api/                    # Go REST API, transactional outbox dispatcher, and result/incident processor
 ├── pulsewatch-scheduler/              # Go service claiming due monitors (FOR UPDATE SKIP LOCKED) into RabbitMQ
 ├── pulsewatch-probe-worker/           # Go concurrent HTTP/HTTPS worker with SSRF protection and SSL checks

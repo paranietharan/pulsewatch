@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_incidents_active ON incidents(monitor_id, status)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_unique ON incidents(monitor_id)
 WHERE status IN ('OPEN', 'ACKNOWLEDGED');
 CREATE INDEX IF NOT EXISTS idx_incidents_monitor_started ON incidents(monitor_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_incidents_started_at ON incidents(started_at DESC);
