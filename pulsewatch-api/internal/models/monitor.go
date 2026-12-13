@@ -7,6 +7,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const MaskedSecretPlaceholder = "••••••••"
+
 type Monitor struct {
 	ID                   uuid.UUID         `json:"id"`
 	UserID               uuid.UUID         `json:"user_id"`
@@ -31,6 +33,7 @@ type Monitor struct {
 	Uptime7d             float64           `json:"uptime_7d"`
 	Uptime30d            float64           `json:"uptime_30d"`
 	AvgResponseTimeMs    int               `json:"avg_response_time_ms"`
+	AlertChannelIDs      []uuid.UUID       `json:"alert_channel_ids"`
 	CreatedAt            time.Time         `json:"created_at"`
 	UpdatedAt            time.Time         `json:"updated_at"`
 }
@@ -75,12 +78,32 @@ type IncidentUpdate struct {
 type AlertChannel struct {
 	ID        uuid.UUID       `json:"id"`
 	UserID    uuid.UUID       `json:"user_id"`
-	Type      string          `json:"type"` // EMAIL, WEBHOOK, SLACK, etc.
+	Type      string          `json:"type"` // EMAIL, WEBHOOK
 	Name      string          `json:"name"`
 	Config    json.RawMessage `json:"config"`
 	IsEnabled bool            `json:"is_enabled"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// Sanitized returns a copy of AlertChannel with any webhook signing secret masked for safe API output.
+func (ac AlertChannel) Sanitized() AlertChannel {
+	out := ac
+	if len(ac.Config) == 0 {
+		return out
+	}
+	var m map[string]any
+	if err := json.Unmarshal(ac.Config, &m); err != nil {
+		return out
+	}
+	if sec, ok := m["secret"].(string); ok && sec != "" {
+		m["secret"] = MaskedSecretPlaceholder
+		m["has_secret"] = true
+		if masked, err := json.Marshal(m); err == nil {
+			out.Config = masked
+		}
+	}
+	return out
 }
 
 type DashboardSummary struct {

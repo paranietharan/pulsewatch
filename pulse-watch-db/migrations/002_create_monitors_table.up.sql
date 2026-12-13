@@ -1,5 +1,5 @@
 -- PulseWatch Database Migration: 002_create_monitors_table.up.sql
--- Description: Create monitors table for tracking endpoints and probe configurations
+-- Description: Create monitors table for tracking endpoints, thresholds, and probe configurations
 
 DO $$
 BEGIN
@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS monitors (
     status monitor_status NOT NULL DEFAULT 'PENDING',
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     ssl_check_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    failure_threshold INTEGER NOT NULL DEFAULT 3 CHECK (failure_threshold >= 1),
+    recovery_threshold INTEGER NOT NULL DEFAULT 2 CHECK (recovery_threshold >= 1),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    consecutive_successes INTEGER NOT NULL DEFAULT 0,
     last_checked_at TIMESTAMPTZ,
     next_check_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     uptime_24h NUMERIC(5, 2) NOT NULL DEFAULT 100.00,

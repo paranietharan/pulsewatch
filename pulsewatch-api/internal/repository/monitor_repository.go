@@ -17,6 +17,7 @@ import (
 var (
 	ErrMonitorNotFound      = errors.New("monitor not found")
 	ErrAlertChannelNotFound = errors.New("alert channel not found")
+	ErrIncidentNotFound     = errors.New("incident not found")
 )
 
 type MonitorRepository struct {
@@ -27,16 +28,66 @@ func NewMonitorRepository(db *pgxpool.Pool) *MonitorRepository {
 	return &MonitorRepository{db: db}
 }
 
+func deduplicateUUIDs(ids []uuid.UUID) []uuid.UUID {
+	if len(ids) == 0 {
+		return []uuid.UUID{}
+	}
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	out := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func bindOwnedAlertChannelsTx(ctx context.Context, tx pgx.Tx, monitorID, userID uuid.UUID, channelIDs []uuid.UUID) ([]uuid.UUID, error) {
+	uniqueIDs := deduplicateUUIDs(channelIDs)
+	if len(uniqueIDs) == 0 {
+		return []uuid.UUID{}, nil
+	}
+
+	var ownedCount int
+	err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM alert_channels
+		WHERE user_id = $1 AND id = ANY($2);
+	`, userID, uniqueIDs).Scan(&ownedCount)
+	if err != nil {
+		return nil, fmt.Errorf("verify alert channel ownership: %w", err)
+	}
+	if ownedCount != len(uniqueIDs) {
+		return nil, ErrAlertChannelNotFound
+	}
+
+	for _, chID := range uniqueIDs {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO monitor_alert_channels (monitor_id, alert_channel_id)
+			VALUES ($1, $2)
+			ON CONFLICT DO NOTHING;
+		`, monitorID, chID)
+		if err != nil {
+			return nil, fmt.Errorf("bind alert channel to monitor: %w", err)
+		}
+	}
+	return uniqueIDs, nil
+}
+
 func (r *MonitorRepository) Create(ctx context.Context, m *models.Monitor, channelIDs []uuid.UUID) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	headersJSON, err := json.Marshal(m.Headers)
 	if err != nil {
-		headersJSON = []byte("{}")
+		return fmt.Errorf("marshal monitor headers: %w", err)
 	}
 
 	query := `
@@ -82,16 +133,14 @@ func (r *MonitorRepository) Create(ctx context.Context, m *models.Monitor, chann
 		return fmt.Errorf("failed to insert monitor: %w", err)
 	}
 
-	for _, chID := range channelIDs {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO monitor_alert_channels (monitor_id, alert_channel_id)
-			VALUES ($1, $2)
-			ON CONFLICT DO NOTHING;
-		`, m.ID, chID)
-		if err != nil {
-			return fmt.Errorf("failed to bind alert channel to monitor: %w", err)
-		}
+	bound, err := bindOwnedAlertChannelsTx(ctx, tx, m.ID, m.UserID, channelIDs)
+	if err != nil {
+		return err
 	}
+	m.AlertChannelIDs = bound
+	m.Uptime24h = 100.0
+	m.Uptime7d = 100.0
+	m.Uptime30d = 100.0
 
 	return tx.Commit(ctx)
 }
@@ -107,39 +156,41 @@ func (r *MonitorRepository) ListByUserID(ctx context.Context, userID uuid.UUID, 
 
 	var countQuery string
 	var query string
-	var args []interface{}
-	var countArgs []interface{}
+	var args []any
+	var countArgs []any
 
 	if status != "" {
 		countQuery = "SELECT COUNT(*) FROM monitors WHERE user_id = $1 AND status = $2::monitor_status;"
-		countArgs = []interface{}{userID, status}
+		countArgs = []any{userID, status}
 		query = `
-			SELECT id, user_id, name, url, method, interval_seconds, timeout_seconds,
-			       expected_status_code, headers, body, status, is_active, ssl_check_enabled,
-			       failure_threshold, recovery_threshold, consecutive_failures, consecutive_successes,
-			       last_checked_at, next_check_at, uptime_24h, uptime_7d, uptime_30d,
-			       avg_response_time_ms, created_at, updated_at
-			FROM monitors
-			WHERE user_id = $1 AND status = $2::monitor_status
-			ORDER BY created_at DESC
+			SELECT m.id, m.user_id, m.name, m.url, m.method, m.interval_seconds, m.timeout_seconds,
+			       m.expected_status_code, m.headers, m.body, m.status, m.is_active, m.ssl_check_enabled,
+			       m.failure_threshold, m.recovery_threshold, m.consecutive_failures, m.consecutive_successes,
+			       m.last_checked_at, m.next_check_at, m.uptime_24h, m.uptime_7d, m.uptime_30d,
+			       m.avg_response_time_ms, m.created_at, m.updated_at,
+			       COALESCE(ARRAY(SELECT mac.alert_channel_id FROM monitor_alert_channels mac WHERE mac.monitor_id = m.id ORDER BY mac.created_at ASC), '{}')
+			FROM monitors m
+			WHERE m.user_id = $1 AND m.status = $2::monitor_status
+			ORDER BY m.created_at DESC
 			LIMIT $3 OFFSET $4;
 		`
-		args = []interface{}{userID, status, limit, offset}
+		args = []any{userID, status, limit, offset}
 	} else {
 		countQuery = "SELECT COUNT(*) FROM monitors WHERE user_id = $1;"
-		countArgs = []interface{}{userID}
+		countArgs = []any{userID}
 		query = `
-			SELECT id, user_id, name, url, method, interval_seconds, timeout_seconds,
-			       expected_status_code, headers, body, status, is_active, ssl_check_enabled,
-			       failure_threshold, recovery_threshold, consecutive_failures, consecutive_successes,
-			       last_checked_at, next_check_at, uptime_24h, uptime_7d, uptime_30d,
-			       avg_response_time_ms, created_at, updated_at
-			FROM monitors
-			WHERE user_id = $1
-			ORDER BY created_at DESC
+			SELECT m.id, m.user_id, m.name, m.url, m.method, m.interval_seconds, m.timeout_seconds,
+			       m.expected_status_code, m.headers, m.body, m.status, m.is_active, m.ssl_check_enabled,
+			       m.failure_threshold, m.recovery_threshold, m.consecutive_failures, m.consecutive_successes,
+			       m.last_checked_at, m.next_check_at, m.uptime_24h, m.uptime_7d, m.uptime_30d,
+			       m.avg_response_time_ms, m.created_at, m.updated_at,
+			       COALESCE(ARRAY(SELECT mac.alert_channel_id FROM monitor_alert_channels mac WHERE mac.monitor_id = m.id ORDER BY mac.created_at ASC), '{}')
+			FROM monitors m
+			WHERE m.user_id = $1
+			ORDER BY m.created_at DESC
 			LIMIT $2 OFFSET $3;
 		`
-		args = []interface{}{userID, limit, offset}
+		args = []any{userID, limit, offset}
 	}
 
 	var total int
@@ -155,51 +206,10 @@ func (r *MonitorRepository) ListByUserID(ctx context.Context, userID uuid.UUID, 
 
 	var monitors []models.Monitor
 	for rows.Next() {
-		var m models.Monitor
-		var headersRaw []byte
-		var body *string
-
-		err := rows.Scan(
-			&m.ID,
-			&m.UserID,
-			&m.Name,
-			&m.URL,
-			&m.Method,
-			&m.IntervalSeconds,
-			&m.TimeoutSeconds,
-			&m.ExpectedStatusCode,
-			&headersRaw,
-			&body,
-			&m.Status,
-			&m.IsActive,
-			&m.SSLCheckEnabled,
-			&m.FailureThreshold,
-			&m.RecoveryThreshold,
-			&m.ConsecutiveFailures,
-			&m.ConsecutiveSuccesses,
-			&m.LastCheckedAt,
-			&m.NextCheckAt,
-			&m.Uptime24h,
-			&m.Uptime7d,
-			&m.Uptime30d,
-			&m.AvgResponseTimeMs,
-			&m.CreatedAt,
-			&m.UpdatedAt,
-		)
+		m, err := scanMonitorRow(rows)
 		if err != nil {
-			return nil, 0, fmt.Errorf("failed to scan monitor row: %w", err)
+			return nil, 0, err
 		}
-
-		if len(headersRaw) > 0 {
-			_ = json.Unmarshal(headersRaw, &m.Headers)
-		}
-		if m.Headers == nil {
-			m.Headers = make(map[string]string)
-		}
-		if body != nil {
-			m.Body = *body
-		}
-
 		monitors = append(monitors, m)
 	}
 
@@ -208,19 +218,31 @@ func (r *MonitorRepository) ListByUserID(ctx context.Context, userID uuid.UUID, 
 
 func (r *MonitorRepository) GetByIDAndUserID(ctx context.Context, monitorID, userID uuid.UUID) (*models.Monitor, error) {
 	query := `
-		SELECT id, user_id, name, url, method, interval_seconds, timeout_seconds,
-		       expected_status_code, headers, body, status, is_active, ssl_check_enabled,
-		       failure_threshold, recovery_threshold, consecutive_failures, consecutive_successes,
-		       last_checked_at, next_check_at, uptime_24h, uptime_7d, uptime_30d,
-		       avg_response_time_ms, created_at, updated_at
-		FROM monitors
-		WHERE id = $1 AND user_id = $2;
+		SELECT m.id, m.user_id, m.name, m.url, m.method, m.interval_seconds, m.timeout_seconds,
+		       m.expected_status_code, m.headers, m.body, m.status, m.is_active, m.ssl_check_enabled,
+		       m.failure_threshold, m.recovery_threshold, m.consecutive_failures, m.consecutive_successes,
+		       m.last_checked_at, m.next_check_at, m.uptime_24h, m.uptime_7d, m.uptime_30d,
+		       m.avg_response_time_ms, m.created_at, m.updated_at,
+		       COALESCE(ARRAY(SELECT mac.alert_channel_id FROM monitor_alert_channels mac WHERE mac.monitor_id = m.id ORDER BY mac.created_at ASC), '{}')
+		FROM monitors m
+		WHERE m.id = $1 AND m.user_id = $2;
 	`
+	m, err := scanMonitorRow(r.db.QueryRow(ctx, query, monitorID, userID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrMonitorNotFound
+		}
+		return nil, err
+	}
+	return &m, nil
+}
+
+func scanMonitorRow(row pgx.Row) (models.Monitor, error) {
 	var m models.Monitor
 	var headersRaw []byte
 	var body *string
 
-	err := r.db.QueryRow(ctx, query, monitorID, userID).Scan(
+	err := row.Scan(
 		&m.ID,
 		&m.UserID,
 		&m.Name,
@@ -246,31 +268,42 @@ func (r *MonitorRepository) GetByIDAndUserID(ctx context.Context, monitorID, use
 		&m.AvgResponseTimeMs,
 		&m.CreatedAt,
 		&m.UpdatedAt,
+		&m.AlertChannelIDs,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrMonitorNotFound
+			return m, err
 		}
-		return nil, fmt.Errorf("failed to query monitor: %w", err)
+		return m, fmt.Errorf("failed to scan monitor row: %w", err)
 	}
 
 	if len(headersRaw) > 0 {
-		_ = json.Unmarshal(headersRaw, &m.Headers)
+		if err := json.Unmarshal(headersRaw, &m.Headers); err != nil {
+			return m, fmt.Errorf("failed to unmarshal monitor headers: %w", err)
+		}
 	}
 	if m.Headers == nil {
 		m.Headers = make(map[string]string)
 	}
+	if m.AlertChannelIDs == nil {
+		m.AlertChannelIDs = []uuid.UUID{}
+	}
 	if body != nil {
 		m.Body = *body
 	}
-
-	return &m, nil
+	return m, nil
 }
 
-func (r *MonitorRepository) Update(ctx context.Context, m *models.Monitor) error {
+func (r *MonitorRepository) Update(ctx context.Context, m *models.Monitor, channelIDs *[]uuid.UUID) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	headersJSON, err := json.Marshal(m.Headers)
 	if err != nil {
-		headersJSON = []byte("{}")
+		return fmt.Errorf("marshal monitor headers: %w", err)
 	}
 
 	query := `
@@ -287,9 +320,10 @@ func (r *MonitorRepository) Update(ctx context.Context, m *models.Monitor) error
 		    recovery_threshold = $10,
 		    ssl_check_enabled = $11,
 		    updated_at = NOW()
-		WHERE id = $12 AND user_id = $13;
+		WHERE id = $12 AND user_id = $13
+		RETURNING updated_at;
 	`
-	res, err := r.db.Exec(ctx, query,
+	err = tx.QueryRow(ctx, query,
 		m.Name,
 		m.URL,
 		m.Method,
@@ -303,33 +337,86 @@ func (r *MonitorRepository) Update(ctx context.Context, m *models.Monitor) error
 		m.SSLCheckEnabled,
 		m.ID,
 		m.UserID,
-	)
+	).Scan(&m.UpdatedAt)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrMonitorNotFound
+		}
 		return fmt.Errorf("failed to update monitor: %w", err)
 	}
-	if res.RowsAffected() == 0 {
-		return ErrMonitorNotFound
+
+	if channelIDs != nil {
+		if _, err := tx.Exec(ctx, "DELETE FROM monitor_alert_channels WHERE monitor_id = $1;", m.ID); err != nil {
+			return fmt.Errorf("clear monitor alert channels: %w", err)
+		}
+		bound, err := bindOwnedAlertChannelsTx(ctx, tx, m.ID, m.UserID, *channelIDs)
+		if err != nil {
+			return err
+		}
+		m.AlertChannelIDs = bound
 	}
-	return nil
+
+	return tx.Commit(ctx)
 }
 
 func (r *MonitorRepository) SetEnabled(ctx context.Context, monitorID, userID uuid.UUID, enabled bool) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	query := `
 		UPDATE monitors
 		SET is_active = $1,
 		    status = CASE WHEN $1 = FALSE THEN 'PENDING'::monitor_status ELSE status END,
+		    consecutive_failures = CASE WHEN $1 = FALSE THEN 0 ELSE consecutive_failures END,
+		    consecutive_successes = CASE WHEN $1 = FALSE THEN 0 ELSE consecutive_successes END,
 		    next_check_at = CASE WHEN $1 = TRUE THEN NOW() ELSE next_check_at END,
 		    updated_at = NOW()
 		WHERE id = $2 AND user_id = $3;
 	`
-	res, err := r.db.Exec(ctx, query, enabled, monitorID, userID)
+	res, err := tx.Exec(ctx, query, enabled, monitorID, userID)
 	if err != nil {
 		return fmt.Errorf("failed to update monitor status: %w", err)
 	}
 	if res.RowsAffected() == 0 {
 		return ErrMonitorNotFound
 	}
-	return nil
+
+	if !enabled {
+		// Resolve any active incidents cleanly when a monitor is paused so stale OPEN rows never wedge future alerting.
+		rows, err := tx.Query(ctx, `
+			UPDATE incidents
+			SET status = 'RESOLVED'::incident_status,
+			    resolved_at = NOW(),
+			    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - started_at))::INTEGER),
+			    updated_at = NOW()
+			WHERE monitor_id = $1 AND status IN ('OPEN', 'ACKNOWLEDGED')
+			RETURNING id;
+		`, monitorID)
+		if err != nil {
+			return fmt.Errorf("resolve incidents on pause: %w", err)
+		}
+		resolvedIDs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (uuid.UUID, error) {
+			var id uuid.UUID
+			err := row.Scan(&id)
+			return id, err
+		})
+		if err != nil {
+			return fmt.Errorf("collect resolved incidents: %w", err)
+		}
+		for _, incID := range resolvedIDs {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO incident_updates (incident_id, status, message)
+				VALUES ($1, 'RESOLVED'::incident_update_status, 'Monitor paused by user');
+			`, incID); err != nil {
+				return fmt.Errorf("insert pause incident update: %w", err)
+			}
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *MonitorRepository) Delete(ctx context.Context, monitorID, userID uuid.UUID) error {
@@ -344,10 +431,12 @@ func (r *MonitorRepository) Delete(ctx context.Context, monitorID, userID uuid.U
 }
 
 func (r *MonitorRepository) GetResults(ctx context.Context, monitorID, userID uuid.UUID, page, limit int) ([]models.Heartbeat, int, error) {
-	// First verify monitor belongs to user
 	var exists bool
 	err := r.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM monitors WHERE id = $1 AND user_id = $2);", monitorID, userID).Scan(&exists)
-	if err != nil || !exists {
+	if err != nil {
+		return nil, 0, fmt.Errorf("check monitor ownership: %w", err)
+	}
+	if !exists {
 		return nil, 0, ErrMonitorNotFound
 	}
 
@@ -416,7 +505,10 @@ func (r *MonitorRepository) GetResults(ctx context.Context, monitorID, userID uu
 func (r *MonitorRepository) GetIncidents(ctx context.Context, monitorID, userID uuid.UUID, page, limit int) ([]models.Incident, int, error) {
 	var exists bool
 	err := r.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM monitors WHERE id = $1 AND user_id = $2);", monitorID, userID).Scan(&exists)
-	if err != nil || !exists {
+	if err != nil {
+		return nil, 0, fmt.Errorf("check monitor ownership: %w", err)
+	}
+	if !exists {
 		return nil, 0, ErrMonitorNotFound
 	}
 
@@ -449,6 +541,7 @@ func (r *MonitorRepository) GetIncidents(ctx context.Context, monitorID, userID 
 	defer rows.Close()
 
 	var incidents []models.Incident
+	var incidentIDs []uuid.UUID
 	for rows.Next() {
 		var inc models.Incident
 		var cause *string
@@ -471,9 +564,99 @@ func (r *MonitorRepository) GetIncidents(ctx context.Context, monitorID, userID 
 			inc.CauseSummary = *cause
 		}
 		incidents = append(incidents, inc)
+		incidentIDs = append(incidentIDs, inc.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
 	}
 
-	return incidents, total, rows.Err()
+	if len(incidentIDs) > 0 {
+		upRows, err := r.db.Query(ctx, `
+			SELECT id, incident_id, status, message, created_at
+			FROM incident_updates
+			WHERE incident_id = ANY($1)
+			ORDER BY created_at ASC, id ASC;
+		`, incidentIDs)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to query incident updates: %w", err)
+		}
+		defer upRows.Close()
+
+		updatesByIncident := make(map[uuid.UUID][]models.IncidentUpdate, len(incidentIDs))
+		for upRows.Next() {
+			var u models.IncidentUpdate
+			if err := upRows.Scan(&u.ID, &u.IncidentID, &u.Status, &u.Message, &u.CreatedAt); err != nil {
+				return nil, 0, fmt.Errorf("failed to scan incident update: %w", err)
+			}
+			updatesByIncident[u.IncidentID] = append(updatesByIncident[u.IncidentID], u)
+		}
+		if err := upRows.Err(); err != nil {
+			return nil, 0, err
+		}
+		for i := range incidents {
+			incidents[i].Updates = updatesByIncident[incidents[i].ID]
+		}
+	}
+
+	return incidents, total, nil
+}
+
+func (r *MonitorRepository) AcknowledgeIncident(ctx context.Context, monitorID, incidentID, userID uuid.UUID, message string) (*models.Incident, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var inc models.Incident
+	var cause *string
+	err = tx.QueryRow(ctx, `
+		UPDATE incidents i
+		SET status = CASE WHEN i.status = 'OPEN' THEN 'ACKNOWLEDGED'::incident_status ELSE i.status END,
+		    updated_at = NOW()
+		FROM monitors m
+		WHERE i.id = $1
+		  AND i.monitor_id = $2
+		  AND m.id = i.monitor_id
+		  AND m.user_id = $3
+		RETURNING i.id, i.monitor_id, m.name, i.status, i.cause_summary,
+		          i.started_at, i.resolved_at, i.duration_seconds, i.created_at, i.updated_at;
+	`, incidentID, monitorID, userID).Scan(
+		&inc.ID,
+		&inc.MonitorID,
+		&inc.MonitorName,
+		&inc.Status,
+		&cause,
+		&inc.StartedAt,
+		&inc.ResolvedAt,
+		&inc.DurationSeconds,
+		&inc.CreatedAt,
+		&inc.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrIncidentNotFound
+		}
+		return nil, fmt.Errorf("acknowledge incident: %w", err)
+	}
+	if cause != nil {
+		inc.CauseSummary = *cause
+	}
+
+	if message == "" {
+		message = "Incident acknowledged by operator"
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO incident_updates (incident_id, status, message)
+		VALUES ($1, 'INVESTIGATING'::incident_update_status, $2);
+	`, incidentID, message); err != nil {
+		return nil, fmt.Errorf("insert acknowledgement update: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit acknowledgement: %w", err)
+	}
+	return &inc, nil
 }
 
 func (r *MonitorRepository) GetDashboardSummary(ctx context.Context, userID uuid.UUID) (*models.DashboardSummary, error) {
@@ -484,7 +667,7 @@ func (r *MonitorRepository) GetDashboardSummary(ctx context.Context, userID uuid
 			COUNT(*) FILTER (WHERE status = 'DEGRADED') AS degraded,
 			COUNT(*) FILTER (WHERE status = 'DOWN') AS down,
 			COUNT(*) FILTER (WHERE is_active = FALSE) AS paused,
-			COALESCE(AVG(uptime_24h), 100.0) AS avg_uptime,
+			COALESCE(ROUND(AVG(uptime_24h), 2), 100.0) AS avg_uptime,
 			COALESCE(AVG(avg_response_time_ms)::INTEGER, 0) AS avg_latency
 		FROM monitors
 		WHERE user_id = $1;
@@ -504,14 +687,15 @@ func (r *MonitorRepository) GetDashboardSummary(ctx context.Context, userID uuid
 		return nil, fmt.Errorf("failed to calculate dashboard summary: %w", err)
 	}
 
-	// Count active incidents across user's monitors
 	incidentQuery := `
 		SELECT COUNT(*)
 		FROM incidents i
 		JOIN monitors m ON m.id = i.monitor_id
 		WHERE m.user_id = $1 AND i.status IN ('OPEN', 'ACKNOWLEDGED');
 	`
-	_ = r.db.QueryRow(ctx, incidentQuery, userID).Scan(&s.ActiveIncidents)
+	if err := r.db.QueryRow(ctx, incidentQuery, userID).Scan(&s.ActiveIncidents); err != nil {
+		return nil, fmt.Errorf("failed to count active incidents: %w", err)
+	}
 
 	return &s, nil
 }
@@ -532,11 +716,28 @@ func (r *MonitorRepository) ListAlertChannels(ctx context.Context, userID uuid.U
 	var channels []models.AlertChannel
 	for rows.Next() {
 		var ch models.AlertChannel
-		if err := rows.Scan(&ch.ID, &ch.UserID, &ch.Type, &ch.Name, &ch.Config, &ch.IsEnabled, &ch.CreatedAt, &ch.UpdatedAt); err == nil {
-			channels = append(channels, ch)
+		if err := rows.Scan(&ch.ID, &ch.UserID, &ch.Type, &ch.Name, &ch.Config, &ch.IsEnabled, &ch.CreatedAt, &ch.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan alert channel: %w", err)
 		}
+		channels = append(channels, ch)
 	}
 	return channels, rows.Err()
+}
+
+func (r *MonitorRepository) GetAlertChannelByIDAndUserID(ctx context.Context, channelID, userID uuid.UUID) (*models.AlertChannel, error) {
+	var ch models.AlertChannel
+	err := r.db.QueryRow(ctx, `
+		SELECT id, user_id, type, name, config, is_enabled, created_at, updated_at
+		FROM alert_channels
+		WHERE id = $1 AND user_id = $2;
+	`, channelID, userID).Scan(&ch.ID, &ch.UserID, &ch.Type, &ch.Name, &ch.Config, &ch.IsEnabled, &ch.CreatedAt, &ch.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrAlertChannelNotFound
+		}
+		return nil, fmt.Errorf("query alert channel: %w", err)
+	}
+	return &ch, nil
 }
 
 func (r *MonitorRepository) CreateAlertChannel(ctx context.Context, ch *models.AlertChannel) error {
@@ -546,6 +747,25 @@ func (r *MonitorRepository) CreateAlertChannel(ctx context.Context, ch *models.A
 		RETURNING created_at, updated_at;
 	`
 	return r.db.QueryRow(ctx, query, ch.ID, ch.UserID, ch.Type, ch.Name, ch.Config, ch.IsEnabled).Scan(&ch.CreatedAt, &ch.UpdatedAt)
+}
+
+func (r *MonitorRepository) UpdateAlertChannel(ctx context.Context, ch *models.AlertChannel) error {
+	err := r.db.QueryRow(ctx, `
+		UPDATE alert_channels
+		SET name = $1,
+		    config = $2,
+		    is_enabled = $3,
+		    updated_at = NOW()
+		WHERE id = $4 AND user_id = $5
+		RETURNING updated_at;
+	`, ch.Name, ch.Config, ch.IsEnabled, ch.ID, ch.UserID).Scan(&ch.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrAlertChannelNotFound
+		}
+		return fmt.Errorf("update alert channel: %w", err)
+	}
+	return nil
 }
 
 func (r *MonitorRepository) DeleteAlertChannel(ctx context.Context, channelID, userID uuid.UUID) error {

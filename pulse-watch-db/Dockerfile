@@ -1,14 +1,15 @@
 # Multi-stage build for pulse-watch-db migration runner
 FROM golang:1.27.3-alpine3.24 AS builder
 
-WORKDIR /app
+WORKDIR /src
 
 RUN apk add --no-cache ca-certificates tzdata
 
-COPY go.mod go.sum ./
+COPY pulse-watch-db/go.mod pulse-watch-db/go.sum ./pulse-watch-db/
+WORKDIR /src/pulse-watch-db
 RUN go mod download
 
-COPY . .
+COPY pulse-watch-db/ ./
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/bin/pulsewatch-migrator .
 
@@ -21,7 +22,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
     adduser -S -u 10001 -G appgroup appuser
 
 COPY --from=builder /app/bin/pulsewatch-migrator /app/pulsewatch-migrator
-COPY --from=builder /app/migrations /app/migrations
+COPY --from=builder /src/pulse-watch-db/migrations /app/migrations
 
 USER 10001:10001
 

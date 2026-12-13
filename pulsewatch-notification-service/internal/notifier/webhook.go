@@ -5,21 +5,21 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	contracts "pulsewatch-contracts"
 )
 
 type WebhookNotifier struct {
 	client *http.Client
+	guard  *contracts.URLGuard
 }
 
 type WebhookPayload struct {
@@ -37,51 +37,58 @@ type WebhookPayload struct {
 	Timestamp       time.Time  `json:"timestamp"`
 }
 
+// NewWebhookNotifier creates an SSRF-protected WebhookNotifier that blocks loopback, private, and cloud-metadata IPs.
 func NewWebhookNotifier() *WebhookNotifier {
+	return NewWebhookNotifierWithPolicy(false)
+}
+
+// NewWebhookNotifierWithPolicy creates a WebhookNotifier with explicit internal-network SSRF policy.
+func NewWebhookNotifierWithPolicy(allowInternal bool) *WebhookNotifier {
+	guard := contracts.NewURLGuard(allowInternal, 5)
+
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext:         guard.SafeDialContext(5 * time.Second),
 		TLSHandshakeTimeout: 5 * time.Second,
 		MaxIdleConns:        50,
 		IdleConnTimeout:     60 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 	}
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("too many redirects")
-			}
-			return validateWebhookURL(req.URL.String())
-		},
+		Transport:     transport,
+		Timeout:       10 * time.Second,
+		CheckRedirect: guard.SafeCheckRedirect,
 	}
 
 	return &WebhookNotifier{
 		client: client,
+		guard:  guard,
 	}
 }
 
-// Deliver sends a signed webhook POST request with retry logic and returns the delivery outcome status.
+// Deliver sends a signed webhook POST request with SSRF validation and bounded retry backoff.
 func (wn *WebhookNotifier) Deliver(ctx context.Context, deliveryID uuid.UUID, targetURL, secret string, payload WebhookPayload) (status string, attempts int, lastErr error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "FAILED", 0, fmt.Errorf("failed to marshal webhook payload: %w", err)
 	}
 
-	if err := validateWebhookURL(targetURL); err != nil {
+	guard := wn.guard
+	if guard == nil {
+		guard = contracts.NewURLGuard(false, 5)
+	}
+	if _, err := guard.ValidateTargetURL(targetURL); err != nil {
 		return "FAILED", 1, fmt.Errorf("invalid webhook target URL: %w", err)
 	}
 
 	signature := computeHMACSHA256(payloadBytes, secret)
 
-	maxAttempts := 3
-
+	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attempts = attempt
-		req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewBuffer(payloadBytes))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewBuffer(payloadBytes))
 		if err != nil {
 			lastErr = err
 			break
@@ -108,7 +115,6 @@ func (wn *WebhookNotifier) Deliver(ctx context.Context, deliveryID uuid.UUID, ta
 			lastErr = err
 		}
 
-		// Wait before retry with backoff
 		if attempt < maxAttempts {
 			select {
 			case <-ctx.Done():
@@ -122,28 +128,8 @@ func (wn *WebhookNotifier) Deliver(ctx context.Context, deliveryID uuid.UUID, ta
 }
 
 func validateWebhookURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return fmt.Errorf("malformed URL: %w", err)
-	}
-
-	// Must be HTTP or HTTPS
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("scheme must be http or https, got %s", scheme)
-	}
-
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("host cannot be empty")
-	}
-
-	// Basic check for loopback/localhost in development
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return nil
-	}
-
-	return nil
+	_, err := contracts.NewURLGuard(false, 5).ValidateTargetURL(raw)
+	return err
 }
 
 func computeHMACSHA256(payload []byte, secret string) string {

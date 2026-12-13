@@ -1,12 +1,6 @@
--- PulseWatch Database Migration: 007_create_auth_tables.up.sql
--- Description: Create authentication tables (refresh tokens, verification, password reset, outbox)
+-- PulseWatch Database Migration: 006_create_auth_and_outbox_tables.up.sql
+-- Description: Create auth token tables, transactional outbox, and notification idempotency receipts
 
--- 1. Extend users table for verification status and login audit
-ALTER TABLE users 
-ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE,
-ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
-
--- 2. Refresh tokens & sessions
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -20,11 +14,9 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     revoked_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id);
 
--- 3. Email verification tokens (single-use, expiring)
 CREATE TABLE IF NOT EXISTS email_verification_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -34,10 +26,8 @@ CREATE TABLE IF NOT EXISTS email_verification_tokens (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_hash ON email_verification_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user ON email_verification_tokens(user_id);
 
--- 4. Password reset tokens (single-use, expiring)
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -47,10 +37,8 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_hash ON password_reset_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id);
 
--- 5. Transactional Outbox for Authentication Events
 CREATE TABLE IF NOT EXISTS auth_outbox_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     event_type VARCHAR(100) NOT NULL,
@@ -58,10 +46,26 @@ CREATE TABLE IF NOT EXISTS auth_outbox_events (
     payload JSONB NOT NULL,
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED')),
     retry_count INTEGER NOT NULL DEFAULT 0,
+    ready_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     error_message TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     published_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_auth_outbox_pending ON auth_outbox_events(status, created_at ASC) 
-WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_auth_outbox_pending_ready
+    ON auth_outbox_events (ready_at ASC, created_at ASC, id ASC)
+    WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS idx_auth_outbox_published_at
+    ON auth_outbox_events (published_at)
+    WHERE status = 'PUBLISHED';
+
+CREATE TABLE IF NOT EXISTS notification_receipts (
+    message_id TEXT PRIMARY KEY,
+    status VARCHAR(20) NOT NULL DEFAULT 'DELIVERED' CHECK (status IN ('SENDING', 'DELIVERED')),
+    locked_until TIMESTAMPTZ,
+    delivered_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_notification_receipts_delivered_at
+    ON notification_receipts (delivered_at);

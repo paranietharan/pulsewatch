@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -15,24 +17,21 @@ type Config struct {
 	PollInterval time.Duration
 	BatchSize    int
 	LogLevel     string
+	HealthAddr   string
 }
 
 func Load() (*Config, error) {
-	_ = godotenv.Load(".env", "../.env")
+	_ = godotenv.Load(".env", "../.env", "../../.env")
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
-			getEnv("POSTGRES_USER", "pulsewatch"),
-			getEnv("POSTGRES_PASSWORD", "pulsewatch_secret"),
-			getEnv("POSTGRES_HOST", "localhost"),
-			getEnv("POSTGRES_PORT", "5432"),
-			getEnv("POSTGRES_DB", "pulsewatch"),
-			getEnv("POSTGRES_SSLMODE", "disable"),
-		)
+	dbURL, err := resolveDatabaseURL()
+	if err != nil {
+		return nil, err
 	}
 
-	rmqURL := getEnv("RABBITMQ_URL", "amqp://pulsewatch:pulsewatch_secret@localhost:5672/")
+	rmqURL := strings.TrimSpace(os.Getenv("RABBITMQ_URL"))
+	if rmqURL == "" {
+		return nil, errors.New("RABBITMQ_URL environment variable is required")
+	}
 
 	pollSeconds, err := strconv.Atoi(getEnv("SCHEDULER_POLL_INTERVAL_SEC", "5"))
 	if err != nil || pollSeconds < 1 {
@@ -49,8 +48,29 @@ func Load() (*Config, error) {
 		RabbitMQURL:  rmqURL,
 		PollInterval: time.Duration(pollSeconds) * time.Second,
 		BatchSize:    batchSize,
-		LogLevel:     getEnv("LOG_LEVEL", "debug"),
+		LogLevel:     getEnv("LOG_LEVEL", "info"),
+		HealthAddr:   getEnv("SCHEDULER_HEALTH_ADDR", ":8081"),
 	}, nil
+}
+
+func resolveDatabaseURL() (string, error) {
+	if dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); dbURL != "" {
+		return dbURL, nil
+	}
+	user := strings.TrimSpace(os.Getenv("POSTGRES_USER"))
+	pass := os.Getenv("POSTGRES_PASSWORD")
+	dbName := strings.TrimSpace(os.Getenv("POSTGRES_DB"))
+	if user == "" || pass == "" || dbName == "" {
+		return "", errors.New("DATABASE_URL (or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB) is required")
+	}
+	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+		user,
+		pass,
+		getEnv("POSTGRES_HOST", "localhost"),
+		getEnv("POSTGRES_PORT", "5432"),
+		dbName,
+		getEnv("POSTGRES_SSLMODE", "disable"),
+	), nil
 }
 
 func getEnv(key, fallback string) string {

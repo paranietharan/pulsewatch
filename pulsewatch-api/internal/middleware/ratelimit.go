@@ -6,18 +6,23 @@ import (
 	"time"
 )
 
+const defaultMaxRateLimitEntries = 10000
+
 type clientRecord struct {
 	tokens     float64
 	lastUpdate time.Time
 }
 
-// RateLimiter implements a thread-safe token bucket rate limiter per client IP.
+// RateLimiter implements a bounded, thread-safe token bucket rate limiter per client IP.
 type RateLimiter struct {
-	mu         sync.RWMutex
+	mu         sync.Mutex
 	records    map[string]*clientRecord
-	rate       float64       // Tokens added per second
-	capacity   float64       // Maximum burst capacity
-	cleanupInt time.Duration // Interval to purge stale records
+	rate       float64
+	capacity   float64
+	maxEntries int
+	cleanupInt time.Duration
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // NewRateLimiter creates a rate limiter allowing capacity requests with a refill rate.
@@ -26,11 +31,20 @@ func NewRateLimiter(rate float64, capacity float64) *RateLimiter {
 		records:    make(map[string]*clientRecord),
 		rate:       rate,
 		capacity:   capacity,
+		maxEntries: defaultMaxRateLimitEntries,
 		cleanupInt: 5 * time.Minute,
+		stopCh:     make(chan struct{}),
 	}
 
 	go rl.cleanupLoop()
 	return rl
+}
+
+// Stop terminates the background cleanup goroutine cleanly.
+func (rl *RateLimiter) Stop() {
+	rl.stopOnce.Do(func() {
+		close(rl.stopCh)
+	})
 }
 
 func (rl *RateLimiter) allow(ip string) bool {
@@ -40,6 +54,9 @@ func (rl *RateLimiter) allow(ip string) bool {
 	now := time.Now()
 	rec, exists := rl.records[ip]
 	if !exists {
+		if len(rl.records) >= rl.maxEntries {
+			rl.evictOldestLocked(now)
+		}
 		rl.records[ip] = &clientRecord{
 			tokens:     rl.capacity - 1,
 			lastUpdate: now,
@@ -47,7 +64,6 @@ func (rl *RateLimiter) allow(ip string) bool {
 		return true
 	}
 
-	// Refill tokens
 	elapsed := now.Sub(rec.lastUpdate).Seconds()
 	rec.tokens += elapsed * rl.rate
 	if rec.tokens > rl.capacity {
@@ -63,19 +79,42 @@ func (rl *RateLimiter) allow(ip string) bool {
 	return false
 }
 
+func (rl *RateLimiter) evictOldestLocked(now time.Time) {
+	var oldestKey string
+	var oldestTime time.Time
+	for ip, rec := range rl.records {
+		if now.Sub(rec.lastUpdate) > 10*time.Minute {
+			delete(rl.records, ip)
+			continue
+		}
+		if oldestKey == "" || rec.lastUpdate.Before(oldestTime) {
+			oldestKey = ip
+			oldestTime = rec.lastUpdate
+		}
+	}
+	if len(rl.records) >= rl.maxEntries && oldestKey != "" {
+		delete(rl.records, oldestKey)
+	}
+}
+
 func (rl *RateLimiter) cleanupLoop() {
 	ticker := time.NewTicker(rl.cleanupInt)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		rl.mu.Lock()
-		now := time.Now()
-		for ip, rec := range rl.records {
-			if now.Sub(rec.lastUpdate) > 10*time.Minute {
-				delete(rl.records, ip)
+	for {
+		select {
+		case <-rl.stopCh:
+			return
+		case <-ticker.C:
+			rl.mu.Lock()
+			now := time.Now()
+			for ip, rec := range rl.records {
+				if now.Sub(rec.lastUpdate) > 10*time.Minute {
+					delete(rl.records, ip)
+				}
 			}
+			rl.mu.Unlock()
 		}
-		rl.mu.Unlock()
 	}
 }
 

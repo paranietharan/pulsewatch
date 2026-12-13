@@ -6,36 +6,33 @@ Welcome, Agent. This document establishes the development rules, operational sta
 
 ## 1. Project Mission & High-Level Architecture
 
-**PulseWatch** is a distributed, backend-focused uptime monitoring platform built primarily in **Go**, utilizing **PostgreSQL** for persistent relational storage, **Redis** for distributed locking/caching, **RabbitMQ** for asynchronous job scheduling and result dispatch, and **Next.js** for the frontend analytical dashboard.
+**PulseWatch** is a distributed, backend-focused HTTP/HTTPS uptime monitoring platform built in **Go**, utilizing **PostgreSQL** for persistent relational storage, transactional outbox, and receipt deduplication, and **RabbitMQ** for asynchronous job scheduling, result ingestion, and notification dispatch. The web dashboard is maintained separately (`pulse-watch-web`).
 
 ### Core Data & Event Flow
 ```
 +-------------------------------------------------------------------------------+
-|                                Next.js Dashboard                              |
+|                         Web Dashboard (pulse-watch-web)                       |
 +-------------------------------------------------------------------------------+
                                       ▲
                                       │ REST API (JSON)
                                       ▼
 +-------------------------------------------------------------------------------+
-|                            API Service (pulsewatch-api)                       |
+|                 API + Result Processor + Outbox (pulsewatch-api)              |
 +-------------------------------------------------------------------------------+
-                                      │
-                                      ▼
+          ▲                           ▲                           │
+          │ consumes monitor.results  │ PostgreSQL (state,        │ outbox dispatch
+          │ & delivery_outcome        │ outbox & receipts)        │ (email / webhook)
+          │                           ▼                           ▼
 +---------------------+      +---------------------+      +---------------------+
-| pulsewatch-scheduler|      |     PostgreSQL      |◄─────|pulsewatch-notif-svc |
+| pulsewatch-scheduler|◄────►|     PostgreSQL      |◄────►|pulsewatch-notif-svc |
 +---------------------+      +---------------------+      +---------------------+
            │                                                         ▲
-           │ publishes monitor.checks                                │ consumes monitor.results
+           │ publishes monitor.checks                                │ consumes notifications.*
            ▼                                                         │
-   +---------------+                                         +---------------+
-   |   RabbitMQ    |────────────────────────────────────────►|   RabbitMQ    |
-   | monitor.checks|                                         |monitor.results|
-   +---------------+                                         +---------------+
-           │
-           ▼ consumes check jobs
-+-------------------------+
-| pulsewatch-probe-worker |
-+-------------------------+
+   +---------------+         +-------------------------+             │
+   |   RabbitMQ    |────────►| pulsewatch-probe-worker |─────────────┘
+   |pulsewatch.dir.|         |  (HTTP/HTTPS prober)    |  (via monitor.results -> API)
+   +---------------+         +-------------------------+
 ```
 
 ---
@@ -47,26 +44,21 @@ pulsewatch/
 ├── .env.example                       # Canonical template for all environment variables
 ├── .env                               # Local environment variables (git-ignored)
 ├── .gitignore                         # Project-wide git exclusion rules
-├── docker-compose.yml                 # Local multi-container infrastructure (Postgres, RabbitMQ, etc.)
+├── .dockerignore                      # Docker build context exclusions
+├── .github/dependabot.yml             # Automated weekly Go module and Docker dependency updates
+├── Makefile                           # Common dev, migration, lint, build, and test targets
+├── docker-compose.yml                 # Local multi-container stack (Postgres, RabbitMQ, Mailpit, Go services)
+├── go.work                            # Go workspace coordinating all 6 modules
 ├── AGENTS.md                          # AI agent development rules & guidelines (this file)
-├── context.md                         # Comprehensive platform context and architectural specifications
-├── Readme.md                          # Project overview and entrypoint
-├── docs/                              # Architectural diagrams and design specifications
-│   └── overall diagram.png
-├── pulse-watch-db/                    # PostgreSQL schema migrations and management tooling
-│   ├── main.go                        # Go migration runner (up, down, status, force) using golang-migrate
-│   ├── go.mod                         # Go module dependencies
-│   ├── README.md                      # Migration CLI documentation
-│   └── migrations/                    # Versioned up/down SQL migration files
-├── pulsewatch-api/                    # Go REST API (Authentication, Monitor CRUD, History, Incidents)
-│   ├── go.mod
-│   └── Readme.md
-├── pulsewatch-scheduler/              # Go service scheduling monitor probes into RabbitMQ
-│   └── Readme.md
-├── pulsewatch-probe-worker/           # Go concurrent worker probing HTTP/TCP endpoints
-│   └── Readme.md
-└── pulsewatch-notification-service/   # Go service processing results, incident state, and alerting
-    └── Readme.md
+├── README.md                          # Concise project overview and verified architecture diagram
+├── docs/                              # Verified architecture diagram
+│   └── architecture.svg
+├── pkg/contracts/                     # Shared AMQP topology/session, event schemas, SSRF URLGuard, logging, metrics
+├── pulse-watch-db/                    # PostgreSQL schema migrations (001–007) and Go migration CLI
+├── pulsewatch-api/                    # Go REST API, transactional outbox dispatcher, and result/incident processor
+├── pulsewatch-scheduler/              # Go service claiming due monitors (FOR UPDATE SKIP LOCKED) into RabbitMQ
+├── pulsewatch-probe-worker/           # Go concurrent HTTP/HTTPS worker with SSRF protection and SSL checks
+└── pulsewatch-notification-service/   # Go service delivering HTML-escaped emails and SSRF-safe HMAC webhooks
 ```
 
 ---

@@ -2,77 +2,95 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	contracts "pulsewatch-contracts"
 	"pulsewatch-probe-worker/internal/config"
 	"pulsewatch-probe-worker/internal/probe"
 	"pulsewatch-probe-worker/internal/worker"
-
-	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	}))
+	logger, logLevel := contracts.NewLogger("info")
 	slog.SetDefault(logger)
 
-	logger.Info("Starting PulseWatch Probe Worker Service...")
-
-	// Load Configuration
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("Failed to load configuration", "error", err)
 		os.Exit(1)
 	}
+	contracts.SetLogLevel(logLevel, cfg.LogLevel)
 
-	// Connect to RabbitMQ
-	rmqConn, err := amqp.Dial(cfg.RabbitMQURL)
+	logger.Info("Starting PulseWatch Probe Worker Service...",
+		"region", cfg.Region,
+		"concurrency", cfg.WorkerCount,
+		"prefetch", cfg.PrefetchCount,
+		"allow_internal_probes", cfg.AllowInternalProbes,
+	)
+
+	rmqSession, err := contracts.DialAMQPSession(cfg.RabbitMQURL, logger)
 	if err != nil {
 		logger.Error("Failed to connect to RabbitMQ", "error", err)
 		os.Exit(1)
 	}
-	defer rmqConn.Close()
+	defer func() { _ = rmqSession.Close() }()
 	logger.Info("Connected to RabbitMQ successfully")
 
-	// Initialize Prober & Worker Pool
-	prober := probe.NewProber(cfg.Region)
-	pool := worker.NewWorkerPool(rmqConn, prober, cfg.WorkerCount, cfg.PrefetchCount, logger)
+	metrics := contracts.NewMetrics()
+	prober := probe.NewProberWithOptions(cfg.Region, cfg.AllowInternalProbes, cfg.DegradedThresholdMs)
+	pool := worker.NewWorkerPool(rmqSession, prober, cfg.WorkerCount, cfg.PrefetchCount, logger, metrics)
+
+	healthMux := http.NewServeMux()
+	healthMux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if !rmqSession.IsHealthy() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"degraded","service":"pulsewatch-probe-worker"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","service":"pulsewatch-probe-worker"}`))
+	})
+	healthMux.Handle("/metrics", metrics.Handler())
+
+	healthSrv := &http.Server{
+		Addr:              cfg.HealthAddr,
+		Handler:           healthMux,
+		ReadHeaderTimeout: 3 * time.Second,
+	}
+	go func() {
+		if err := healthSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("Probe worker health server stopped", "error", err)
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := pool.Start(ctx); err != nil {
-		logger.Error("Failed to start probe worker pool", "error", err)
-		os.Exit(1)
-	}
+	poolDone := make(chan struct{})
+	go func() {
+		defer close(poolDone)
+		pool.Run(ctx)
+	}()
 
-	// Graceful Shutdown on SIGINT / SIGTERM
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
 
 	sig := <-shutdown
-	logger.Info("Shutdown signal received, draining probe workers...", "signal", sig.String())
-
+	logger.Info("Shutdown signal received, draining active probes cleanly...", "signal", sig.String())
 	cancel()
 
-	// Wait for active probes to complete
-	drainDone := make(chan struct{})
-	go func() {
-		pool.Stop()
-		close(drainDone)
-	}()
+	<-poolDone
 
-	select {
-	case <-drainDone:
-		logger.Info("All probe workers drained cleanly")
-	case <-time.After(10 * time.Second):
-		logger.Warn("Timed out waiting for probe workers to drain")
-	}
+	hCtx, hCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer hCancel()
+	_ = healthSrv.Shutdown(hCtx)
 
 	logger.Info("PulseWatch Probe Worker Service shut down gracefully")
 }

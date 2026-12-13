@@ -6,6 +6,8 @@
 
 # Go
 bin/
+/pulsewatch-db
+/pulsewatch-notification-service/pulsewatch-notification-service
 *.exe
 *.exe~
 *.dll
@@ -13,12 +15,6 @@ bin/
 *.dylib
 *.test
 *.out
-
-# Node / Next.js
-node_modules/
-.next/
-out/
-.vercel
 
 # IDEs
 .idea/

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"pulsewatch-api/internal/models"
 	"pulsewatch-api/internal/rabbitmq"
 	"pulsewatch-api/internal/repository"
+	contracts "pulsewatch-contracts"
 )
 
 var (
@@ -24,24 +26,20 @@ var (
 	ErrRevokedTokenReused = errors.New("security alert: refresh token reuse detected; session terminated")
 )
 
-// AuthResponse holds credentials and user profile returned on successful login or token refresh.
 type AuthResponse struct {
 	AccessToken  string          `json:"access_token"`
 	RefreshToken string          `json:"refresh_token"`
-	ExpiresIn    int64           `json:"expires_in"` // Access token expiry in seconds
+	ExpiresIn    int64           `json:"expires_in"`
 	User         models.SafeUser `json:"user"`
 }
 
-// SignupParams holds input parameters for registration.
 type SignupParams struct {
-	FirstName   string
-	LastName    string
-	Email       string
-	Password    string
-	FrontendURL string
+	FirstName string
+	LastName  string
+	Email     string
+	Password  string
 }
 
-// AuthService handles all authentication and account security business logic.
 type AuthService struct {
 	cfg          *config.Config
 	db           *database.DB
@@ -72,7 +70,18 @@ func NewAuthService(
 	}
 }
 
-// Signup registers a new user and queues a verification email atomically.
+func (s *AuthService) canonicalFrontendURL() string {
+	raw := strings.TrimSpace(s.cfg.FrontendURL)
+	if idx := strings.IndexByte(raw, ','); idx != -1 {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	if raw == "" {
+		return "http://localhost:3000"
+	}
+	return strings.TrimRight(raw, "/")
+}
+
+// Signup registers a new user and queues a verification email atomically using only the server-configured FrontendURL.
 func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.SafeUser, error) {
 	email := strings.TrimSpace(strings.ToLower(params.Email))
 	firstName := strings.TrimSpace(params.FirstName)
@@ -99,8 +108,9 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 	}
 
 	var createdUser *models.User
+	correlationID := contracts.CorrelationIDFromContext(ctx)
+	frontendURL := s.canonicalFrontendURL()
 
-	// Execute transactional write for User, Verification Token, and Outbox Event
 	err = s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		var createErr error
 		createdUser, createErr = s.userRepo.Create(ctx, tx, newUser)
@@ -108,7 +118,6 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 			return createErr
 		}
 
-		// Store verification token
 		evt := &models.EmailVerificationToken{
 			UserID:    createdUser.ID,
 			TokenHash: tokenHash,
@@ -118,18 +127,11 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 			return err
 		}
 
-		frontendURL := strings.TrimRight(params.FrontendURL, "/")
-		if frontendURL == "" {
-			frontendURL = strings.TrimRight(s.cfg.FrontendURL, "/")
-		}
-
-		// Prepare Outbox Event
-		eventPayload := rabbitmq.BaseEvent{
-			EventID:       uuid.New(),
-			EventType:     rabbitmq.RoutingKeyEmailVerification,
-			SchemaVersion: "1.0",
-			OccurredAt:    time.Now().UTC(),
-			Payload: rabbitmq.VerificationEmailPayload{
+		payloadBytes, err := contracts.NewBaseEvent(
+			uuid.New(),
+			rabbitmq.RoutingKeyEmailVerification,
+			correlationID,
+			rabbitmq.VerificationEmailPayload{
 				UserID:            createdUser.ID,
 				Email:             createdUser.Email,
 				Name:              createdUser.FullName(),
@@ -137,9 +139,7 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 				ExpiresAt:         evt.ExpiresAt,
 				FrontendURL:       frontendURL,
 			},
-		}
-
-		payloadBytes, err := json.Marshal(eventPayload)
+		)
 		if err != nil {
 			return fmt.Errorf("failed to serialize outbox event: %w", err)
 		}
@@ -149,10 +149,8 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 			RoutingKey: rabbitmq.RoutingKeyEmailVerification,
 			Payload:    payloadBytes,
 		}
-
 		return s.outboxRepo.Create(ctx, tx, outboxEvent)
 	})
-
 	if err != nil {
 		return nil, err
 	}
@@ -161,19 +159,19 @@ func (s *AuthService) Signup(ctx context.Context, params SignupParams) (*models.
 	return &safe, nil
 }
 
-// Login authenticates credentials, issues JWT access token and rotating refresh token session.
+// Login authenticates credentials with timing-equalized comparison and issues access + rotating refresh tokens.
 func (s *AuthService) Login(ctx context.Context, email, password, userAgent, ipAddress string) (*AuthResponse, error) {
 	cleanEmail := strings.TrimSpace(strings.ToLower(email))
 
 	user, err := s.userRepo.GetByEmail(ctx, cleanEmail)
 	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
+			s.pwdService.DummyCompare(password)
 			return nil, ErrInvalidCredentials
 		}
 		return nil, err
 	}
 
-	// Verify password using constant-time comparison
 	if err := s.pwdService.ComparePassword(user.PasswordHash, password); err != nil {
 		return nil, ErrInvalidCredentials
 	}
@@ -181,28 +179,24 @@ func (s *AuthService) Login(ctx context.Context, email, password, userAgent, ipA
 	if !user.IsActive {
 		return nil, ErrAccountDisabled
 	}
-
 	if !user.IsVerified {
 		return nil, ErrAccountUnverified
 	}
 
-	// Generate Access Token (JWT)
 	accessToken, err := s.tokenService.GenerateAccessToken(user)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate access token: %w", err)
 	}
 
-	// Generate Refresh Token
 	rawRefreshToken, tokenHash, err := s.tokenService.GenerateOpaqueToken()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
 	}
 
-	familyID := uuid.New()
 	refreshToken := &models.RefreshToken{
 		UserID:    user.ID,
 		TokenHash: tokenHash,
-		FamilyID:  familyID,
+		FamilyID:  uuid.New(),
 		IsRevoked: false,
 		ExpiresAt: time.Now().UTC().Add(s.cfg.RefreshTokenExpiry),
 		UserAgent: userAgent,
@@ -213,10 +207,11 @@ func (s *AuthService) Login(ctx context.Context, email, password, userAgent, ipA
 		return nil, fmt.Errorf("failed to store refresh token: %w", err)
 	}
 
-	// Update last login timestamp asynchronously
-	go func(id uuid.UUID) {
-		_ = s.userRepo.UpdateLastLogin(context.Background(), id)
-	}(user.ID)
+	loginCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := s.userRepo.UpdateLastLogin(loginCtx, user.ID); err != nil {
+		slog.Warn("Failed to update last_login_at", "user_id", user.ID, "error", err)
+	}
 
 	return &AuthResponse{
 		AccessToken:  accessToken,
@@ -226,7 +221,7 @@ func (s *AuthService) Login(ctx context.Context, email, password, userAgent, ipA
 	}, nil
 }
 
-// RefreshToken implements refresh token rotation and token family theft detection.
+// RefreshToken rotates refresh tokens atomically and detects compromised token replay.
 func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken, userAgent, ipAddress string) (*AuthResponse, error) {
 	if rawRefreshToken == "" {
 		return nil, ErrInvalidCredentials
@@ -241,10 +236,10 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken, userAge
 		return nil, err
 	}
 
-	// REUSE DETECTION: If this token was already revoked, a compromised token is being replayed!
 	if rt.IsRevoked {
-		// Invalidate the entire family to protect the user
-		_ = s.tokenRepo.RevokeFamily(ctx, nil, rt.FamilyID)
+		if revErr := s.tokenRepo.RevokeFamily(ctx, nil, rt.FamilyID); revErr != nil {
+			slog.Error("Failed to revoke compromised refresh token family", "family_id", rt.FamilyID, "error", revErr)
+		}
 		return nil, ErrRevokedTokenReused
 	}
 
@@ -256,12 +251,10 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken, userAge
 	if err != nil {
 		return nil, err
 	}
-
 	if !user.IsActive {
 		return nil, ErrAccountDisabled
 	}
 
-	// Rotate token: revoke old token, issue new token in the same family
 	newRawRefreshToken, newTokenHash, err := s.tokenService.GenerateOpaqueToken()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate new refresh token: %w", err)
@@ -270,7 +263,7 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken, userAge
 	newRefreshToken := &models.RefreshToken{
 		UserID:    user.ID,
 		TokenHash: newTokenHash,
-		FamilyID:  rt.FamilyID, // Keep same family
+		FamilyID:  rt.FamilyID,
 		IsRevoked: false,
 		ExpiresAt: time.Now().UTC().Add(s.cfg.RefreshTokenExpiry),
 		UserAgent: userAgent,
@@ -284,6 +277,10 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken, userAge
 		return s.tokenRepo.CreateRefreshToken(ctx, tx, newRefreshToken)
 	})
 	if err != nil {
+		if errors.Is(err, repository.ErrTokenAlreadyRevoked) {
+			_ = s.tokenRepo.RevokeFamily(ctx, nil, rt.FamilyID)
+			return nil, ErrRevokedTokenReused
+		}
 		return nil, fmt.Errorf("failed to rotate refresh token: %w", err)
 	}
 
@@ -306,7 +303,10 @@ func (s *AuthService) Logout(ctx context.Context, rawRefreshToken string) error 
 		return nil
 	}
 	tokenHash := s.tokenService.HashToken(rawRefreshToken)
-	_ = s.tokenRepo.RevokeRefreshToken(ctx, nil, tokenHash)
+	err := s.tokenRepo.RevokeRefreshToken(ctx, nil, tokenHash)
+	if err != nil && !errors.Is(err, repository.ErrTokenNotFound) && !errors.Is(err, repository.ErrTokenAlreadyRevoked) {
+		return err
+	}
 	return nil
 }
 
@@ -320,14 +320,15 @@ func (s *AuthService) GetCurrentUser(ctx context.Context, userID uuid.UUID) (*mo
 	return &safe, nil
 }
 
-// ForgotPassword generates a password reset token and queues an email via outbox.
-// Returns success without leaking whether the email exists.
-func (s *AuthService) ForgotPassword(ctx context.Context, email, callerFrontendURL string) error {
+// ForgotPassword generates a password reset token and queues an email using only the server-configured FrontendURL.
+func (s *AuthService) ForgotPassword(ctx context.Context, email string) error {
 	cleanEmail := strings.TrimSpace(strings.ToLower(email))
 	user, err := s.userRepo.GetByEmail(ctx, cleanEmail)
 	if err != nil {
-		// Return generic success to prevent account enumeration
-		return nil
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil
+		}
+		return err
 	}
 
 	if !user.IsActive {
@@ -345,27 +346,19 @@ func (s *AuthService) ForgotPassword(ctx context.Context, email, callerFrontendU
 		ExpiresAt: time.Now().UTC().Add(s.cfg.ResetTokenExpiry),
 	}
 
-	frontendURL := strings.TrimRight(callerFrontendURL, "/")
-	if frontendURL == "" {
-		frontendURL = strings.TrimRight(s.cfg.FrontendURL, "/")
-	}
-
-	eventPayload := rabbitmq.BaseEvent{
-		EventID:       uuid.New(),
-		EventType:     rabbitmq.RoutingKeyEmailPasswordReset,
-		SchemaVersion: "1.0",
-		OccurredAt:    time.Now().UTC(),
-		Payload: rabbitmq.PasswordResetEmailPayload{
+	payloadBytes, err := contracts.NewBaseEvent(
+		uuid.New(),
+		rabbitmq.RoutingKeyEmailPasswordReset,
+		contracts.CorrelationIDFromContext(ctx),
+		rabbitmq.PasswordResetEmailPayload{
 			UserID:      user.ID,
 			Email:       user.Email,
 			Name:        user.FullName(),
 			ResetToken:  rawResetToken,
 			ExpiresAt:   prt.ExpiresAt,
-			FrontendURL: frontendURL,
+			FrontendURL: s.canonicalFrontendURL(),
 		},
-	}
-
-	payloadBytes, err := json.Marshal(eventPayload)
+	)
 	if err != nil {
 		return fmt.Errorf("failed to serialize outbox event: %w", err)
 	}
@@ -388,11 +381,7 @@ func (s *AuthService) ForgotPassword(ctx context.Context, email, callerFrontendU
 func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword string) error {
 	tokenHash := s.tokenService.HashToken(rawToken)
 	prt, err := s.tokenRepo.GetPasswordResetTokenByHash(ctx, tokenHash)
-	if err != nil {
-		return ErrInvalidCredentials
-	}
-
-	if !prt.IsValid() {
+	if err != nil || !prt.IsValid() {
 		return ErrInvalidCredentials
 	}
 
@@ -402,17 +391,15 @@ func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword s
 	}
 
 	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
-		// Consume single-use token atomically
 		if err := s.tokenRepo.ConsumePasswordResetToken(ctx, tx, tokenHash); err != nil {
+			if errors.Is(err, repository.ErrTokenConsumed) {
+				return ErrInvalidCredentials
+			}
 			return err
 		}
-
-		// Update user password
 		if err := s.userRepo.UpdatePassword(ctx, tx, prt.UserID, newPasswordHash); err != nil {
 			return err
 		}
-
-		// Revoke all existing sessions for this user across devices
 		return s.tokenRepo.RevokeUserSessions(ctx, tx, prt.UserID)
 	})
 }
@@ -421,29 +408,30 @@ func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword s
 func (s *AuthService) VerifyEmail(ctx context.Context, rawToken string) error {
 	tokenHash := s.tokenService.HashToken(rawToken)
 	evt, err := s.tokenRepo.GetVerificationTokenByHash(ctx, tokenHash)
-	if err != nil {
-		return ErrInvalidCredentials
-	}
-
-	if !evt.IsValid() {
+	if err != nil || !evt.IsValid() {
 		return ErrInvalidCredentials
 	}
 
 	return s.db.WithTx(ctx, func(tx pgx.Tx) error {
 		if err := s.tokenRepo.ConsumeVerificationToken(ctx, tx, tokenHash); err != nil {
+			if errors.Is(err, repository.ErrTokenConsumed) {
+				return ErrInvalidCredentials
+			}
 			return err
 		}
 		return s.userRepo.MarkEmailVerified(ctx, tx, evt.UserID)
 	})
 }
 
-// ResendVerification generates and sends a new verification token if account is unverified.
-func (s *AuthService) ResendVerification(ctx context.Context, email, callerFrontendURL string) error {
+// ResendVerification generates and sends a new verification token using only the server-configured FrontendURL.
+func (s *AuthService) ResendVerification(ctx context.Context, email string) error {
 	cleanEmail := strings.TrimSpace(strings.ToLower(email))
 	user, err := s.userRepo.GetByEmail(ctx, cleanEmail)
 	if err != nil {
-		// Avoid account enumeration
-		return nil
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil
+		}
+		return err
 	}
 
 	if user.IsVerified || !user.IsActive {
@@ -461,27 +449,21 @@ func (s *AuthService) ResendVerification(ctx context.Context, email, callerFront
 		ExpiresAt: time.Now().UTC().Add(s.cfg.VerifyTokenExpiry),
 	}
 
-	frontendURL := strings.TrimRight(callerFrontendURL, "/")
-	if frontendURL == "" {
-		frontendURL = strings.TrimRight(s.cfg.FrontendURL, "/")
-	}
-
-	eventPayload := rabbitmq.BaseEvent{
+	payloadBytes, err := json.Marshal(rabbitmq.BaseEvent{
 		EventID:       uuid.New(),
 		EventType:     rabbitmq.RoutingKeyEmailResendVerification,
-		SchemaVersion: "1.0",
+		SchemaVersion: contracts.SchemaVersionV1,
 		OccurredAt:    time.Now().UTC(),
-		Payload: rabbitmq.VerificationEmailPayload{
+		CorrelationID: contracts.CorrelationIDFromContext(ctx),
+		Payload: mustRawJSON(rabbitmq.VerificationEmailPayload{
 			UserID:            user.ID,
 			Email:             user.Email,
 			Name:              user.FullName(),
 			VerificationToken: rawVerifyToken,
 			ExpiresAt:         evt.ExpiresAt,
-			FrontendURL:       frontendURL,
-		},
-	}
-
-	payloadBytes, err := json.Marshal(eventPayload)
+			FrontendURL:       s.canonicalFrontendURL(),
+		}),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to serialize outbox event: %w", err)
 	}
@@ -498,4 +480,9 @@ func (s *AuthService) ResendVerification(ctx context.Context, email, callerFront
 		}
 		return s.outboxRepo.Create(ctx, tx, outboxEvent)
 	})
+}
+
+func mustRawJSON(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }
