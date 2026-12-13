@@ -48,4 +48,4 @@ go run pulse-watch-db/main.go status
 go run pulse-watch-db/main.go down
 ```
 
-See [configuration](configuration.md) for environment settings and [the migration guide](../pulse-watch-db/README.md) for database commands. The Mailpit integration test accepts `MAILPIT_API_URL` (default `http://localhost:8025`).
+See [configuration](configuration.md) for environment settings. The Mailpit integration test accepts `MAILPIT_API_URL` (default `http://localhost:8025`).
