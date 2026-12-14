@@ -1,5 +1,5 @@
 # Multi-stage build for pulsewatch-scheduler
-FROM golang:1.27.3-alpine3.24 AS builder
+FROM golang:1.27.4-alpine3.24 AS builder
 
 WORKDIR /src
 
@@ -14,7 +14,7 @@ COPY pulsewatch-scheduler/ ./
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/bin/pulsewatch-scheduler ./cmd/scheduler
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 WORKDIR /app
 
