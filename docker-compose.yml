@@ -235,6 +235,27 @@ services:
     networks:
       - pulsewatch-network
 
+  # ----------------------------------------------------------------------------
+  # Next.js Web Dashboard
+  # ----------------------------------------------------------------------------
+  web:
+    build:
+      context: ./pulse-watch-web
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8080}
+    container_name: pulsewatch-web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8080}
+      INTERNAL_API_URL: http://api:8080
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - pulsewatch-network
+
 volumes:
   postgres_data:
     name: pulsewatch_postgres_data

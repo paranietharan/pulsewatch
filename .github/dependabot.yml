@@ -27,11 +27,25 @@ updates:
       - "/pulsewatch-scheduler"
       - "/pulsewatch-probe-worker"
       - "/pulsewatch-notification-service"
+      - "/pulse-watch-web"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       docker-images:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "npm"
+    directory: "/pulse-watch-web"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      npm-dependencies:
         patterns:
           - "*"
         update-types:

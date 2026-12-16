@@ -1,6 +1,6 @@
 # PulseWatch
 
-Distributed HTTP/HTTPS uptime monitoring and incident alerting backend built with Go, PostgreSQL, and RabbitMQ.
+Distributed HTTP/HTTPS uptime monitoring and incident alerting platform built with Go, PostgreSQL, RabbitMQ, and a Next.js web dashboard in [`pulse-watch-web/`](pulse-watch-web/) (available at `http://localhost:3000` when running with Docker Compose).
 
 ![PulseWatch Architecture](docs/architecture.svg)
 

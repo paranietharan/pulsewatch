@@ -1,5 +1,5 @@
 INFRA_SERVICES := postgres rabbitmq mailpit
-APP_SERVICES := api scheduler probe-worker notification-service
+APP_SERVICES := api scheduler probe-worker notification-service web
 
 .PHONY: up-seed up-migrate up db-seed db down down-volumes
 
