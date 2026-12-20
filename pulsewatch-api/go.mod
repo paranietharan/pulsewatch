@@ -9,7 +9,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/joho/godotenv v1.5.1
 	github.com/rabbitmq/amqp091-go v1.17.0
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	pulsewatch-contracts v0.0.0
 )
 
